@@ -48,8 +48,9 @@ tests run with every extractor that is installed.
   `extract()` goes on to the next program. Do not work around the sandbox. The
   links to the parts are inside the output folder so that Keka can read them.
 - To run the archive tests with Keka, use a temporary folder it may use:
-  `TMPDIR=~/some-folder python3 -m unittest`. Elsewhere they are skipped. GitHub
-  tests the same commands with plain unrar on Linux.
+  `TMPDIR=~/some-folder python3 -m unittest`. Elsewhere they are skipped. All
+  passed with Keka 1.6.8. GitHub tests the same commands with plain unrar on
+  Linux, because Keka cannot be given access there.
 
 ## Windows
 
