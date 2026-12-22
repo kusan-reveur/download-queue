@@ -1,10 +1,9 @@
 #!/usr/bin/env python3
-"""Work through a list of MegaUp links using your own browser.
+"""Work through a list of download links using your own browser.
 
-MegaUp's download host shows a Cloudflare check that is meant for a person, so
-this script does not try to get past it. It opens each link in your normal
-browser, you pass the check and press download, and the script does the rest:
-it waits for the file, moves it to the output folder, records it and opens the
+It opens each link in your normal browser and you start the download, including
+any check the site has for people. The script does the rest: it recognises the
+download, waits for it, moves it to the output folder, records it and opens the
 next link. RAR files are extracted once every part is there, then deleted.
 """
 from __future__ import annotations
@@ -12,42 +11,63 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import plistlib
 import re
 import select
 import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import urllib.error
 import urllib.request
 import webbrowser
+from dataclasses import dataclass, field
 from pathlib import Path
-from urllib.parse import unquote_plus, urlsplit
+from urllib.parse import parse_qsl, unquote_plus, urlsplit
 
 POLL_SECONDS = 1.0
-PARTIAL_SUFFIXES = (".crdownload", ".part", ".download")
+START_WINDOW = 10 * 60  # A download starting this soon after its link opened needs no other proof.
+RENAME_SECONDS = 60  # How long to remember a partial file that disappears while it is being renamed.
+PARTIAL_SUFFIXES = (".crdownload", ".part", ".download")  # Chrome and others, Firefox, Safari
+PAGE_SUFFIXES = (".html", ".htm", ".php", ".asp", ".aspx", ".jsp")
 STATE_NAME = ".megaup-done.json"
 HELP = "Commands: s = skip, r = reopen (add a number for a specific link), q = quit"
 
 
 # --- Links -----------------------------------------------------------------
 
+def host_of(url: str) -> str:
+    try:
+        return urlsplit(url).hostname or ""
+    except ValueError:
+        return ""
+
+
+def is_megaup(url: str) -> bool:
+    return ("." + host_of(url)).endswith(".megaup.net")
+
+
+def same_site(first: str, second: str) -> bool:
+    """Compare sites, so that files.example.com matches www.example.com."""
+    def site(url):
+        labels = host_of(url).split(".")
+        if labels[-1].isdigit():  # IP address
+            return labels
+        country = len(labels) > 2 and len(labels[-1]) == 2 and len(labels[-2]) <= 3  # like co.uk
+        return labels[-3:] if country else labels[-2:]
+    return site(first) == site(second) != [""]
+
+
 def parse_links(text: str) -> tuple[list[str], list[str]]:
-    """Return (unique MegaUp links in order, lines that are not MegaUp links)."""
+    """Return (unique web links in order, lines that are not web links)."""
     links: list[str] = []
     bad: list[str] = []
     for line in text.lstrip("\ufeff").splitlines():
         line = line.strip()
         if not line or line.startswith("#"):
             continue
-        try:
-            parts = urlsplit(line)
-            host = parts.hostname or ""
-        except ValueError:
-            bad.append(line)
-            continue
-        is_megaup = host == "megaup.net" or host.endswith(".megaup.net")
-        if parts.scheme not in ("http", "https") or not is_megaup or not parts.path.strip("/"):
+        if not re.match(r"https?://", line, re.IGNORECASE) or not host_of(line) or re.search(r"\s", line):
             bad.append(line)
         elif line not in links:
             links.append(line)
@@ -55,20 +75,55 @@ def parse_links(text: str) -> tuple[list[str], list[str]]:
 
 
 def expected_name(url: str) -> str | None:
-    """MegaUp links look like /<id>/<file name>; the name part is optional."""
-    segments = [s for s in urlsplit(url).path.split("/") if s]
-    return unquote_plus(segments[1]) if len(segments) > 1 else None
+    """The file name a link mentions, if any."""
+    parts = urlsplit(url)
+    segments = [unquote_plus(s) for s in parts.path.split("/") if s]
+    if is_megaup(url) and len(segments) > 1:  # /<id>/<file name>
+        return segments[1]
+    for text in segments[::-1] + [value for _, value in parse_qsl(parts.query)]:
+        stem, ext = os.path.splitext(text)
+        if ext.lower() in PAGE_SUFFIXES:  # Such as /file/123/name.zip.html
+            text, ext = stem, os.path.splitext(stem)[1]
+        if re.fullmatch(r"\.(?=\d*[a-z])[a-z0-9]{1,8}", ext, re.IGNORECASE) and "/" not in text:
+            return text
+    return None
 
 
-def normalise(name: str) -> str:
-    """Ignore case, punctuation and the ' (1)' browsers add to duplicates."""
-    stem, ext = os.path.splitext(name)
-    stem = re.sub(r"\s*\(\d+\)$", "", stem)
-    return re.sub(r"[\W_]+", "", stem + ext).casefold()
+def name_fit(url: str, name: str) -> str:
+    """How a file name fits a link: "same", "similar", "different" or "unknown"."""
+    def pieces(text):
+        stem, ext = os.path.splitext(text)
+        stem = re.sub(r"\s*\(\d+\)$", "", stem)  # Chrome and Firefox add " (1)" to duplicates.
+        plain = re.sub(r"[\W_]+", "", stem).casefold()
+        part = re.search(r"\.part(\d+)(?:-\d+)?$", stem, re.IGNORECASE)
+        base = stem[:part.start()] if part else re.sub(r"-\d+$", "", stem)  # Safari adds "-2".
+        return plain, ext.lower(), part and int(part[1]), re.sub(r"[\W_]+", "", base).casefold()
+
+    wanted = expected_name(url)
+    if not wanted:
+        return "unknown"
+    plain, ext, part, base = pieces(name)
+    wanted_plain, wanted_ext, wanted_part, wanted_base = pieces(wanted)
+    if (plain, ext) == (wanted_plain, wanted_ext):
+        return "same"
+    if part == wanted_part and wanted_ext in ("", ext):
+        # Similar: one name is the other plus something, such as a site's tag.
+        # The digit checks keep "episode1" and "episode10" apart.
+        short, long = sorted((base, wanted_base), key=len)
+        before = r"(?<!\d)" if short[:1].isdigit() else ""
+        after = r"(?!\d)" if short[-1:].isdigit() else ""
+        if short == long or (len(short) >= 4 and re.search(before + re.escape(short) + after, long)):
+            return "similar"
+    return "different"
 
 
 def is_gone(url: str) -> bool:
-    """True if MegaUp's public file page says the file no longer exists."""
+    """True if MegaUp's public file page says the file no longer exists.
+
+    Other sites are not asked: a request could use up a one-time link.
+    """
+    if not is_megaup(url):
+        return False
     request = urllib.request.Request(url, headers={"User-Agent": "megaup-queue/1.0"})
     try:
         with urllib.request.urlopen(request, timeout=20):
@@ -81,23 +136,69 @@ def is_gone(url: str) -> bool:
 
 # --- Files -----------------------------------------------------------------
 
-def finished_files(folder: Path) -> dict[str, tuple[int, int]]:
-    """Map file name -> (size, mtime) for files no browser is still writing."""
-    names = set(os.listdir(folder))
-    found = {}
-    for name in names:
-        if name.startswith(".") or name.lower().endswith(PARTIAL_SUFFIXES):
+@dataclass
+class Item:
+    """A finished or partial download in the browser's folder."""
+    path: Path
+    name: str | None  # Final name, or None if the browser does not show it yet.
+    partial: bool
+    inode: int  # Stays the same when the browser renames the partial file.
+    signature: tuple[int, int]
+
+
+@dataclass(eq=False)
+class Download:
+    """What we know about an item, remembered from one look to the next."""
+    started: float  # When we first saw it.
+    last_seen: float = 0.0
+    ignored: bool = False
+    url: str | None = None
+    looks: int = 0
+    signature: tuple[int, int] | None = None
+    sources: list[str] = field(default_factory=list)
+    asked: bool = False
+    shown: bool = False
+    name: str | None = None
+    partial: bool = False
+
+
+def scan(folder: Path) -> list[Item]:
+    entries = set(os.listdir(folder))
+    items = []
+    for entry in sorted(entries):
+        path = folder / entry
+        stem, suffix = os.path.splitext(entry)
+        partial = suffix.lower() in PARTIAL_SUFFIXES
+        if entry.startswith(".") or (not partial and any(entry + s in entries for s in PARTIAL_SUFFIXES)):
             continue
-        if any(name + suffix in names for suffix in PARTIAL_SUFFIXES):
-            continue
-        path = folder / name
+        name: str | None = entry
+        data = path
+        if partial:
+            # Chrome starts with "Unconfirmed 123"; Firefox adds random letters.
+            hidden = suffix.lower() == ".part" or re.fullmatch(r"\D+ \d+", stem)
+            name = None if hidden else stem
+            if (path / stem).is_file():  # Safari uses a folder.
+                data = path / stem
         try:
-            info = path.stat()
+            info = data.stat()
         except FileNotFoundError:
             continue
-        if path.is_file() and info.st_size:
-            found[name] = (info.st_size, info.st_mtime_ns)
-    return found
+        if partial or (path.is_file() and info.st_size):
+            items.append(Item(path, name, partial, info.st_ino, (info.st_size, info.st_mtime_ns)))
+    return items
+
+
+def recorded_sources(path: Path) -> list[str]:
+    """Web addresses macOS browsers record on a download: the file's and the page's."""
+    if sys.platform != "darwin":
+        return []
+    result = subprocess.run(["xattr", "-px", "com.apple.metadata:kMDItemWhereFroms", str(path)],
+                            capture_output=True, text=True)
+    try:
+        values = plistlib.loads(bytes.fromhex("".join(result.stdout.split()))) if result.returncode == 0 else []
+    except (ValueError, plistlib.InvalidFileException):
+        return []
+    return [v for v in values if isinstance(v, str) and host_of(v)] if isinstance(values, list) else []
 
 
 def move_without_overwriting(source: Path, folder: Path) -> Path:
@@ -128,11 +229,11 @@ def archive_sets(names) -> dict[str, dict[int, str]]:
     """Group RAR volumes: {set name: {part number: file name}}.
 
     Covers name.rar, name.part1.rar + name.part2.rar, and name.rar + name.r00,
-    also when a browser saved a part as "name.part1 (1).rar".
+    also when a browser saved a part as "name.part1 (1).rar" or "name.part1-2.rar".
     """
     sets: dict[str, dict[int, str]] = {}
     for name in names:
-        modern = re.fullmatch(r"(.+)\.part(\d+)(?: ?\(\d+\))?\.rar", name, re.IGNORECASE)
+        modern = re.fullmatch(r"(.+)\.part(\d+)(?: ?\(\d+\)|-\d+)?\.rar", name, re.IGNORECASE)
         classic = re.fullmatch(r"(.+)\.(?:rar|r(\d\d))", name, re.IGNORECASE)
         if modern:
             sets.setdefault(modern[1] + ".part*.rar", {})[int(modern[2])] = name
@@ -245,7 +346,7 @@ def open_in_browser(url: str, app: str | None = None) -> None:
 def notify(message: str) -> None:
     if sys.platform != "darwin":
         return
-    script = ["on run argv", 'display notification (item 1 of argv) with title "MegaUp queue"', "end run"]
+    script = ["on run argv", 'display notification (item 1 of argv) with title "Download queue"', "end run"]
     arguments = [part for line in script for part in ("-e", line)]
     subprocess.run(["osascript", *arguments, message], capture_output=True)
 
@@ -260,21 +361,25 @@ def ask(question: str) -> str:
 # --- Queue -----------------------------------------------------------------
 
 class Queue:
-    def __init__(self, links, watch, output, tabs=1, check=True,
-                 opener=open_in_browser, gone=is_gone, notifier=notify, asker=ask):
+    def __init__(self, links, watch, output, tabs=1, check=True, opener=open_in_browser, gone=is_gone,
+                 notifier=notify, asker=ask, sources=recorded_sources, clock=time.monotonic):
         self.watch, self.output = Path(watch), Path(output)
         self.tabs, self.check = tabs, check
         self.opener, self.gone_check, self.notifier, self.asker = opener, gone, notifier, asker
+        self.sources, self.clock = sources, clock
         self.state_path = self.output / STATE_NAME
         self.done = load_state(self.state_path)
         self.total = len(links)
         self.numbers = {url: i for i, url in enumerate(links, 1)}
         self.waiting = [url for url in links if url not in self.done]
-        self.active: list[str] = []
+        self.active: dict[str, float] = {}  # Open links -> when they were opened.
         self.skipped: list[str] = []
         self.gone: list[str] = []
-        self.known = finished_files(self.watch)  # Already there; not ours.
-        self.last_scan: dict[str, tuple[int, int]] = {}
+        self.downloads: dict[int, Download] = {}  # By inode.
+        self.vanished: dict[str, Download] = {}  # Partial files that were just there, by final name.
+        self.questions: list[tuple[Download, list[str]]] = []  # With the links it could be for.
+        for item, download in self.look():
+            download.ignored = True  # Already there, finished or not: not ours.
         self.can_extract = shutil.which("unar") is not None
         self.archives_changed = True
         self.failures: dict[frozenset[str], str] = {}  # Not retried within a run.
@@ -285,73 +390,162 @@ class Queue:
     def label(self, url: str) -> str:
         return f"[{self.numbers[url]}/{self.total}] {expected_name(url) or url}"
 
+    # Links
+
     def fill(self) -> None:
         while self.waiting and len(self.active) < self.tabs:
             url = self.waiting.pop(0)
-            if self.use_existing(url):
-                continue
             if self.check and self.gone_check(url):
                 print(f"{self.label(url)}: MegaUp says this file no longer exists")
                 self.gone.append(url)
                 continue
-            self.opener(url)
-            self.active.append(url)
+            self.open(url)
             print(f"{self.label(url)}: opened, start the download in your browser")
             self.notifier(f"Ready for you: {self.label(url)}")
 
-    def use_existing(self, url: str) -> bool:
-        """Offer a file that finished while the script was not running."""
-        wanted = expected_name(url)
-        for name in list(self.known):
-            if wanted and normalise(name) == normalise(wanted) and (self.watch / name).exists():
-                if self.asker(f"{self.label(url)}: {name} is already in {self.watch}. Use it? [y/N] ") == "y":
-                    self.finish(url, name)
-                    return True
-        return False
+    def open(self, url: str) -> None:
+        self.active[url] = self.clock()
+        self.opener(url)
+
+    def adopt(self) -> None:
+        """At the start, offer downloads from an earlier run that fit a link."""
+        for item, download in self.look():
+            for url in list(self.waiting):
+                if item.name and name_fit(url, item.name) in ("same", "similar"):
+                    state = "is downloading now" if item.partial else f"is already in {self.watch}"
+                    if self.asker(f"{self.label(url)}: {item.name} {state}. Use it? [y/N] ") != "y":
+                        continue
+                    self.waiting.remove(url)
+                    download.ignored, download.url = False, url
+                    self.active[url] = self.clock()
+                    if not item.partial:
+                        self.finish(url, item)
+                    break
+
+    # Downloads
+
+    def look(self) -> list[tuple[Item, Download]]:
+        """Scan the folder and connect each item to what we know about it."""
+        now = self.clock()
+        previous, self.downloads = self.downloads, {}
+        for download in previous.values():
+            if download.partial and download.name:
+                self.vanished[download.name] = download
+        result = []
+        for item in scan(self.watch):
+            download = previous.get(item.inode) or self.vanished.get(item.name or "") or Download(started=now)
+            download.name, download.partial, download.last_seen = item.name, item.partial, now
+            self.downloads[item.inode] = download
+            result.append((item, download))
+        self.vanished = {name: d for name, d in self.vanished.items()
+                         if d.partial and now - d.last_seen <= RENAME_SECONDS}
+        return result
 
     def collect(self) -> None:
-        scan = finished_files(self.watch)
-        for name, signature in scan.items():
-            if self.known.get(name) == signature or self.last_scan.get(name) != signature:
-                continue  # Not new, or may still be growing.
-            url = self.match(name)
-            if url:
-                self.finish(url, name)
-            else:
-                self.known[name] = signature
-        self.last_scan = scan
+        for item, download in self.look():
+            steady = download.signature == item.signature
+            download.signature = item.signature
+            download.looks += 1
+            if download.ignored or download.looks < 2:
+                continue
+            if download.url and download.url not in self.active:
+                download.ignored = True  # A second copy, or its link was skipped.
+                continue
+            if not download.url and not download.asked and item.name and (item.partial or steady):
+                self.identify(item, download)
+            if download.url and not item.partial and steady:
+                self.finish(download.url, item)
+        self.show_question()
 
-    def match(self, name: str) -> str | None:
-        same = [u for u in self.active if normalise(expected_name(u) or "") == normalise(name)]
-        if len(same) == 1:
-            return same[0]
-        candidates = same or self.active
-        if not candidates:
-            return None
-        print(f"\nNew file: {name}. Its name does not clearly match a link. Which one is it?")
-        for url in candidates:
-            print(f"  {self.numbers[url]} = {self.label(url)}")
-        self.notifier(f"Which link is {name}?")
-        answer = self.asker("Number, or Enter to leave the file alone: ")
-        return next((u for u in candidates if str(self.numbers[u]) == answer), None)
+    def identify(self, item: Item, download: Download) -> None:
+        """Find the link a download belongs to, or ask if that is not clear."""
+        if not any(opened <= download.started for opened in self.active.values()):
+            download.ignored = True  # It started before any of the open links.
+            return
+        if not download.sources and (not item.partial or download.looks <= 10):
+            download.sources = self.sources(item.path)
+        url, candidates = self.decide(item.name, download)
+        if url and (download.sources or not item.partial or name_fit(url, item.name) == "same"):
+            download.url = url
+            if item.partial:
+                print(f"{self.label(url)}: downloading {item.name}")
+        elif not url and candidates and (download.sources or not item.partial):
+            download.asked = True
+            self.questions.append((download, candidates))
+        # Otherwise wait: some browsers record the source only at the end.
 
-    def finish(self, url: str, name: str) -> None:
-        target = move_without_overwriting(self.watch / name, self.output)
-        self.known.pop(name, None)
+    def decide(self, name: str, download: Download) -> tuple[str | None, list[str]]:
+        """Return (link, []) if it is clear, else (None, links it could be)."""
+        started = download.started
+        links = [u for u, opened in self.active.items() if opened <= started]
+        on_site = [u for u in links if not download.sources or any(same_site(u, s) for s in download.sources)]
+        soon = [u for u in on_site if started - self.active[u] <= START_WINDOW]
+        fits = {u: name_fit(u, name) for u in links}
+
+        same = [u for u in links if fits[u] == "same"]
+        if len(same) > 1:
+            same = [u for u in same if u in on_site] or same
+        if same:
+            return (same[0], []) if len(same) == 1 else (None, same)
+        similar = [u for u in soon if fits[u] == "similar"]
+        if len(similar) == 1:
+            return similar[0], []
+        # No name to go by: clear if it is the only link it could have come from.
+        if len(on_site) == 1 and on_site == soon and fits[on_site[0]] == "unknown":
+            return on_site[0], []
+        return None, similar or on_site or links
+
+    def show_question(self) -> None:
+        """Show one open question at a time, without blocking the queue."""
+        while self.questions:
+            download, candidates = self.questions[0]
+            still_open = [u for u in candidates if u in self.active]
+            if download in self.downloads.values() and still_open:
+                if not download.shown:
+                    download.shown = True
+                    source = f" from {host_of(download.sources[-1])}" if download.sources else ""
+                    print(f"\n? Not sure about this download{source}: {download.name}")
+                    if len(still_open) == 1:
+                        print(f"  Is it for {self.label(still_open[0])}? Type y or n.")
+                    else:
+                        print("  Which link is it for? Type the number, or n for none of them.")
+                        for url in still_open:
+                            print(f"  {self.numbers[url]} = {self.label(url)}")
+                    self.notifier(f"Which link is {download.name} for?")
+                return
+            self.questions.pop(0)
+
+    def answer(self, word: str) -> bool:
+        """Handle the reply to the open question. Return False if it is not one."""
+        if not self.questions:
+            return False
+        download, candidates = self.questions[0]
+        still_open = [u for u in candidates if u in self.active]
+        chosen = [u for u in still_open if word == str(self.numbers[u]) or (word == "y" and len(still_open) == 1)]
+        if not chosen and word != "n":
+            return False
+        self.questions.pop(0)
+        if chosen:
+            download.url = chosen[0]
+        else:
+            download.ignored = True
+        return True
+
+    def finish(self, url: str, item: Item) -> None:
+        target = move_without_overwriting(item.path, self.output)
         self.remember(target)
         self.done[url] = target.name
         save_state(self.state_path, self.done)
         self.archives_changed = True
-        if url in self.active:
-            self.active.remove(url)
+        self.active.pop(url, None)
         print(f"{self.label(url)}: saved as {target}")
 
     def remember(self, target: Path) -> None:
         """Do not mistake our own output for a new download."""
         if self.watch == self.output:
-            signature = finished_files(self.watch).get(target.name)
-            if signature:
-                self.known[target.name] = signature
+            self.downloads[target.stat().st_ino] = Download(started=self.clock(), ignored=True)
+
+    # Archives
 
     def extract_archives(self, final: bool = False) -> None:
         """Extract complete sets and delete their archives.
@@ -401,12 +595,13 @@ class Queue:
     def delete_archives(self, names: frozenset[str]) -> None:
         for name in names:
             (self.output / name).unlink()
-            self.known.pop(name, None)
         print(f"Deleted {len(names)} archive file{'s' if len(names) > 1 else ''}")
+
+    # Main loop
 
     def command(self, line: str) -> None:
         words = line.lower().split()
-        if not words:
+        if not words or self.answer(words[0]):
             return
         if words[0] == "q":
             self.quit = True
@@ -415,9 +610,12 @@ class Queue:
         if words[0] not in ("s", "r") or len(chosen) != 1:
             print(HELP)
         elif words[0] == "r":
-            self.opener(chosen[0])
+            opened = self.active[chosen[0]]
+            self.open(chosen[0])
+            if self.clock() - opened <= START_WINDOW:
+                self.active[chosen[0]] = opened  # Its download may have started before this.
         else:
-            self.active.remove(chosen[0])
+            del self.active[chosen[0]]
             self.skipped.append(chosen[0])
             print(f"{self.label(chosen[0])}: skipped")
 
@@ -439,6 +637,7 @@ class Queue:
         if not self.can_extract:
             print("unar is not installed, so RAR files will not be extracted (macOS: brew install unar)")
         try:
+            self.adopt()
             while not self.quit:
                 self.fill()  # First, so you can start the next download meanwhile.
                 if self.archives_changed:
@@ -453,7 +652,7 @@ class Queue:
         return self.summary()
 
     def summary(self) -> bool:
-        left = self.active + self.waiting
+        left = [*self.active, *self.waiting]
         saved = self.total - len(left) - len(self.skipped) - len(self.gone)
         print(f"\n{saved} of {self.total} downloaded to {self.output}")
         for title, urls in (("Skipped", self.skipped), ("No longer on MegaUp", self.gone), ("Not done", left)):
@@ -469,7 +668,7 @@ class Queue:
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("links", type=Path, help="text file with one MegaUp link per line")
+    parser.add_argument("links", type=Path, help="text file with one link per line")
     parser.add_argument("output", type=Path, nargs="?", default=Path("downloads"), help="default: ./downloads")
     parser.add_argument("--watch", type=Path, default=Path.home() / "Downloads",
                         help="folder your browser saves to (default: ~/Downloads)")
@@ -487,9 +686,9 @@ def main() -> int:
     except OSError as error:
         parser.error(str(error))
     for line in bad:
-        print(f"Ignoring, not a MegaUp link: {line}")
+        print(f"Ignoring, not a web link: {line}")
     if not links:
-        parser.error(f"no MegaUp links in {options.links}")
+        parser.error(f"no links in {options.links}")
 
     queue = Queue(links, options.watch.resolve(), options.output.resolve(), options.tabs, not options.no_check,
                   opener=lambda url: open_in_browser(url, options.browser))

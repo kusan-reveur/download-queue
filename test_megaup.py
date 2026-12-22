@@ -1,4 +1,7 @@
+import plistlib
 import shutil
+import subprocess
+import sys
 import tempfile
 import unittest
 import zlib
@@ -81,16 +84,49 @@ EVEN = [("one.txt", b"first file"), ("two.txt", b"other file")]
 
 class LinkTests(unittest.TestCase):
     def test_parse_links(self):
-        text = f"\ufeff{A}\n\n# note\n {B} \r\n{A}\nhttps://evilmegaup.net/x\nfile:///etc/passwd\n-a\nhttps://megaup.net/\n"
+        text = f"\ufeff{A}\n\n# note\n {B} \r\n{A}\nHTTP://example.com\nfile:///etc/passwd\n-a\nhttps://\nhttps://a.com/x https://b.com/y\n"
         links, bad = megaup.parse_links(text)
-        self.assertEqual(links, [A, B])
-        self.assertEqual(bad, ["https://evilmegaup.net/x", "file:///etc/passwd", "-a", "https://megaup.net/"])
+        self.assertEqual(links, [A, B, "HTTP://example.com"])
+        self.assertEqual(bad, ["file:///etc/passwd", "-a", "https://", "https://a.com/x https://b.com/y"])
 
-    def test_names(self):
-        self.assertEqual(megaup.expected_name(B), "Other File.zip")
-        self.assertIsNone(megaup.expected_name(NO_NAME))
-        self.assertEqual(megaup.normalise("My_File.part1.rar"), megaup.normalise("my file.part1 (2).rar"))
-        self.assertNotEqual(megaup.normalise("x.part1.rar"), megaup.normalise("x.part2.rar"))
+    def test_expected_name(self):
+        for url, name in {
+            B: "Other File.zip",
+            NO_NAME: None,
+            "https://host.com/file/123/My%20File.rar.html": "My File.rar",
+            "https://host.com/projects/tool/files/tool-1.2.dmg/download": "tool-1.2.dmg",
+            "https://host.com/get.php?id=5&file=Report.pdf": "Report.pdf",
+            "https://host.com/release/v1.2/": None,
+            "https://host.com/index.html": None,
+            "https://host.com": None,
+        }.items():
+            self.assertEqual(megaup.expected_name(url), name, url)
+
+    def test_name_fit(self):
+        def fit(wanted, name):
+            return megaup.name_fit("https://host.com/" + wanted, name)
+        for wanted, name, result in [
+            ("My_File.part1.rar", "my file.part1 (2).rar", "same"),
+            ("Movie.zip", "Movie-2.zip", "similar"),  # Safari's duplicate
+            ("x.part1.rar", "x.part1-2.rar", "similar"),
+            ("Some_Movie.rar", "Some Movie [site.com].rar", "similar"),
+            ("x.part1.rar", "x.part2.rar", "different"),
+            ("Show_E01.mkv", "Show E010.mkv", "different"),
+            ("Movie.zip", "Movie.dmg", "different"),
+            ("abc.zip", "abcdef.zip", "different"),  # Too short to mean much
+            ("download", "anything.zip", "unknown"),
+        ]:
+            self.assertEqual(fit(wanted, name), result, (wanted, name))
+
+    def test_same_site(self):
+        self.assertTrue(megaup.same_site("https://megaup.net/x", "https://download.megaup.net/"))
+        self.assertFalse(megaup.same_site("https://megaup.net/x", "https://evilmegaup.net/"))
+        self.assertFalse(megaup.same_site("https://a.co.uk/", "https://b.co.uk/"))
+        self.assertFalse(megaup.same_site("https://10.0.0.1/", "https://9.9.0.1/"))
+
+    def test_only_megaup_is_asked_about_deleted_files(self):
+        with mock.patch.object(megaup.urllib.request, "urlopen", side_effect=AssertionError):
+            self.assertFalse(megaup.is_gone("https://example.com/one-time-link"))
 
 
 class QueueCase(unittest.TestCase):
@@ -102,6 +138,7 @@ class QueueCase(unittest.TestCase):
         self.watch.mkdir()
         self.output.mkdir()
         self.opened, self.questions, self.answers = [], [], []
+        self.sources, self.now = {}, 0.0
 
     def queue(self, links, **options):
         def asker(question):
@@ -109,7 +146,8 @@ class QueueCase(unittest.TestCase):
             return self.answers.pop(0) if self.answers else ""
         options.setdefault("gone", lambda url: False)
         return megaup.Queue(links, self.watch, self.output, opener=self.opened.append,
-                            notifier=lambda message: None, asker=asker, **options)
+                            notifier=lambda message: None, asker=asker, clock=lambda: self.now,
+                            sources=lambda path: self.sources.get(path.name, []), **options)
 
     def drop(self, name, text="data"):
         (self.watch / name).write_text(text)
@@ -118,31 +156,32 @@ class QueueCase(unittest.TestCase):
         queue.collect()
         queue.collect()
 
+    def asked(self, queue):
+        return [(download.name, links) for download, links in queue.questions]
+
 
 class QueueTests(QueueCase):
-
     def test_matching_file_is_moved_and_next_link_opens(self):
         queue = self.queue([A, B])
         queue.fill()
         self.assertEqual(self.opened, [A])
         self.drop("My_File.part1.rar")
         queue.collect()
-        self.assertEqual(queue.active, [A])  # Size not yet known to be stable.
+        self.assertEqual(list(queue.active), [A])  # Size not yet known to be stable.
         queue.collect()
         self.assertTrue((self.output / "My_File.part1.rar").exists())
         self.assertFalse((self.watch / "My_File.part1.rar").exists())
         queue.fill()
         self.assertEqual(self.opened, [A, B])
-        self.assertEqual(self.questions, [])
 
-    def test_partial_downloads_are_ignored(self):
+    def test_partial_downloads_are_not_moved(self):
         queue = self.queue([A])
         queue.fill()
         self.drop("Unconfirmed 1.crdownload")
         self.drop("My_File.part1.rar")
         self.drop("My_File.part1.rar.part")
         self.scan(queue)
-        self.assertEqual(queue.active, [A])
+        self.assertEqual(list(queue.active), [A])
 
     def test_growing_file_is_not_moved(self):
         queue = self.queue([A])
@@ -150,32 +189,21 @@ class QueueTests(QueueCase):
         for size in (1, 2, 3):
             self.drop("My_File.part1.rar", "x" * size)
             queue.collect()
-        self.assertEqual(queue.active, [A])
+        self.assertEqual(list(queue.active), [A])
 
-    def test_unrelated_file_stays_unless_confirmed(self):
+    def test_recognised_download_is_not_moved_while_still_being_written(self):
         queue = self.queue([A])
         queue.fill()
-        self.drop("invoice.pdf")
+        self.drop("My_File.part1.rar.crdownload")
         self.scan(queue)
-        self.scan(queue)
-        self.assertTrue((self.watch / "invoice.pdf").exists())
-        self.assertEqual(len(self.questions), 1)  # Asked once, not every second.
-
-    def test_link_without_name_asks(self):
-        self.answers = ["1"]
-        queue = self.queue([NO_NAME])
-        queue.fill()
-        self.drop("whatever.zip")
-        self.scan(queue)
-        self.assertEqual(queue.done, {NO_NAME: "whatever.zip"})
-
-    def test_two_tabs_finish_out_of_order(self):
-        queue = self.queue([A, B], tabs=2)
-        queue.fill()
-        self.drop("Other File.zip")
-        self.scan(queue)
-        self.assertEqual(queue.active, [A])
-        self.assertEqual(self.questions, [])
+        self.assertEqual([d.url for d in queue.downloads.values()], [A])
+        (self.watch / "My_File.part1.rar.crdownload").unlink()
+        for size in (1, 2, 3):
+            self.drop("My_File.part1.rar", "x" * size)
+            queue.collect()
+            self.assertEqual(queue.done, {})
+        queue.collect()
+        self.assertEqual((self.output / "My_File.part1.rar").read_text(), "xxx")
 
     def test_existing_output_is_not_overwritten(self):
         (self.output / "My_File.part1.rar").write_text("old")
@@ -192,18 +220,6 @@ class QueueTests(QueueCase):
         queue.fill()
         self.assertEqual(self.opened, [B])
 
-    def test_file_from_before_the_run_needs_a_yes(self):
-        self.drop("My_File.part1.rar")
-        self.answers = ["", "y"]
-        queue = self.queue([A])
-        queue.fill()
-        self.scan(queue)
-        self.assertEqual(self.opened, [A])
-        self.assertTrue((self.watch / "My_File.part1.rar").exists())
-        again = self.queue([A])
-        again.fill()
-        self.assertTrue((self.output / "My_File.part1.rar").exists())
-
     def test_deleted_links_are_reported_not_opened(self):
         queue = self.queue([A, B], gone=lambda url: url == A)
         queue.fill()
@@ -213,10 +229,10 @@ class QueueTests(QueueCase):
         queue = self.queue([A, B], tabs=2)
         queue.fill()
         queue.command("s")  # Ambiguous with two open.
-        self.assertEqual(queue.active, [A, B])
+        self.assertEqual(list(queue.active), [A, B])
         queue.command("s 1")
         queue.command("r")
-        self.assertEqual((queue.skipped, queue.active, self.opened[-1]), ([A], [B], B))
+        self.assertEqual((queue.skipped, list(queue.active), self.opened[-1]), ([A], [B], B))
 
     def test_browser_can_save_straight_to_output(self):
         self.output = self.watch
@@ -226,7 +242,188 @@ class QueueTests(QueueCase):
         self.scan(queue)
         self.scan(queue)
         self.assertEqual(queue.done, {A: "My_File.part1.rar"})
-        self.assertEqual(self.questions, [])
+        self.assertEqual(queue.questions, [])
+
+
+class IdentifyTests(QueueCase):
+    """Which link does a download belong to?"""
+    X, Y = "https://one.com/page/1", "https://two.com/page/2"  # No file names
+
+    def start(self, links, tabs=None):
+        queue = self.queue(links, tabs=tabs or len(links))
+        queue.fill()
+        self.now += 60
+        return queue
+
+    def test_soon_after_the_only_open_link(self):
+        queue = self.start([self.X])
+        self.drop("whatever.zip")
+        self.scan(queue)
+        self.assertEqual(queue.done, {self.X: "whatever.zip"})
+
+    def test_long_after_opening_asks(self):
+        queue = self.start([self.X])
+        self.now += megaup.START_WINDOW
+        self.drop("whatever.zip")
+        self.scan(queue)
+        self.assertEqual(self.asked(queue), [("whatever.zip", [self.X])])
+
+    def test_start_time_counts_not_finish_time(self):
+        for partial in ("Unconfirmed 42.crdownload", "whatever.zip.crdownload", "whatever.xYz12AbC.zip.part"):
+            with self.subTest(partial):
+                self.setUp()
+                queue = self.start([self.X])
+                self.drop(partial)
+                self.scan(queue)
+                self.now += 5 * 3600
+                self.scan(queue)
+                (self.watch / partial).rename(self.watch / "whatever.zip")
+                self.scan(queue)
+                self.assertEqual(queue.done, {self.X: "whatever.zip"})
+
+    def test_running_before_the_script_is_never_touched(self):
+        for partial in ("mine.zip.download", "Unconfirmed 42.crdownload", "mine.aB12.zip.part"):
+            with self.subTest(partial):
+                self.setUp()
+                self.drop(partial)
+                queue = self.start([self.X])
+                self.sources = {"mine.zip": [self.X]}  # Even if it comes from the same page.
+                self.scan(queue)
+                (self.watch / partial).rename(self.watch / "mine.zip")
+                self.scan(queue)
+                self.assertTrue((self.watch / "mine.zip").exists())
+                self.assertEqual((queue.done, queue.questions), ({}, []))
+
+    def test_safari_folder_running_before_the_script(self):
+        bundle = self.watch / "mine.zip.download"
+        bundle.mkdir()
+        (bundle / "mine.zip").write_text("half")
+        queue = self.start([self.X])
+        self.scan(queue)
+        (self.watch / "mine.zip").write_text("copied, so a new inode")
+        shutil.rmtree(bundle)
+        self.scan(queue)
+        self.assertEqual((queue.done, queue.questions), ({}, []))
+
+    def test_safari_folder_is_recognised_while_downloading(self):
+        queue = self.start([self.X, self.Y])
+        bundle = self.watch / "movie.zip.download"
+        bundle.mkdir()
+        (bundle / "movie.zip").write_text("half")
+        self.sources = {"movie.zip.download": ["https://cdn.net/f?token=1", "https://dl.two.com/"]}
+        self.scan(queue)
+        self.assertEqual([d.url for d in queue.downloads.values()], [self.Y])
+        self.assertEqual(queue.done, {})
+        (bundle / "movie.zip").rename(self.watch / "movie.zip")
+        bundle.rmdir()
+        self.scan(queue)
+        self.assertEqual(queue.done, {self.Y: "movie.zip"})
+
+    def test_names_decide_between_links_on_one_site(self):
+        queue = self.start([A, B])
+        self.sources = {"Other File [megaup].zip": ["https://cdn.net/x", "https://download.megaup.net/"]}
+        self.drop("Other File [megaup].zip")
+        self.scan(queue)
+        self.assertEqual(queue.done, {B: "Other File [megaup].zip"})
+        self.assertEqual(queue.questions, [])
+
+    def test_download_from_another_site_asks_and_does_not_block(self):
+        queue = self.start([A, B])
+        self.sources = {"invoice.pdf": ["https://mail.example.com/"]}
+        self.drop("invoice.pdf")
+        self.scan(queue)
+        self.scan(queue)
+        self.assertEqual(self.asked(queue), [("invoice.pdf", [A, B])])  # Once, not every second.
+        self.drop("Other File.zip")
+        self.scan(queue)
+        self.assertEqual(list(queue.done), [B])
+        queue.command("n")
+        self.scan(queue)
+        self.assertTrue((self.watch / "invoice.pdf").exists())
+        self.assertEqual(queue.questions, [])
+
+    def test_answering_with_a_number_or_yes(self):
+        first, second = "https://one.com/1", "https://one.com/2"
+        queue = self.start([first, second])
+        self.drop("b.zip")
+        self.drop("c.zip")
+        self.scan(queue)
+        self.assertEqual(len(queue.questions), 2)
+        queue.command("7")
+        queue.command("y")  # Two links possible, so "yes" means nothing.
+        self.assertEqual(len(queue.questions), 2)
+        queue.command("2")
+        queue.collect()
+        self.assertEqual(queue.done, {second: "b.zip"})
+        queue.command("y")
+        queue.collect()
+        self.assertEqual(queue.done, {second: "b.zip", first: "c.zip"})
+
+    def test_commands_still_work_while_a_question_is_open(self):
+        queue = self.start([A, B])
+        self.drop("invoice.pdf")
+        self.scan(queue)
+        queue.command("s 1")
+        self.assertEqual(queue.skipped, [A])
+
+    def test_question_survives_the_end_of_the_download(self):
+        queue = self.start([A, B])
+        self.sources = {"odd.zip.download": ["https://download.megaup.net/"]}
+        self.drop("odd.zip.download")
+        self.scan(queue)
+        self.assertEqual(len(queue.questions), 1)
+        (self.watch / "odd.zip").write_text("copied, so a new inode")
+        (self.watch / "odd.zip.download").unlink()
+        self.scan(queue)
+        queue.command("1")
+        self.scan(queue)
+        self.assertEqual(queue.done, {A: "odd.zip"})
+
+    def test_second_copy_is_not_given_to_another_link(self):
+        queue = self.start([A, self.X])
+        self.drop("My_File.part1.rar.crdownload")
+        self.drop("My_File.part1 (1).rar.crdownload")
+        self.scan(queue)
+        for name in ("My_File.part1.rar", "My_File.part1 (1).rar"):
+            (self.watch / (name + ".crdownload")).rename(self.watch / name)
+            self.scan(queue)
+        self.assertEqual(list(queue.done), [A])
+        self.assertEqual(queue.questions, [])
+
+    def test_after_a_restart(self):
+        for running in (False, True):
+            with self.subTest(running=running):
+                self.setUp()
+                name = "My_File.part1.rar"
+                self.drop(name + ".download" * running)
+                self.answers = ["y"]
+                queue = self.queue([A, B])
+                queue.adopt()
+                if running:
+                    self.assertEqual(queue.done, {})
+                    queue.fill()
+                    self.assertEqual(self.opened, [])  # Its page is not opened again.
+                    (self.watch / (name + ".download")).rename(self.watch / name)
+                    self.scan(queue)
+                self.assertEqual(queue.done, {A: name})
+
+    def test_after_a_restart_no_means_no(self):
+        self.drop("My_File.part1.rar")
+        queue = self.queue([A])
+        queue.adopt()
+        queue.fill()
+        self.scan(queue)
+        self.assertEqual((len(self.questions), self.opened, queue.done), (1, [A], {}))
+
+    @unittest.skipUnless(sys.platform == "darwin", "macOS records this")
+    def test_reading_recorded_sources(self):
+        urls = ["https://cdn.net/f?token=1", "https://download.megaup.net/"]
+        self.drop("a.zip")
+        self.assertEqual(megaup.recorded_sources(self.watch / "a.zip"), [])
+        for value, expected in ((plistlib.dumps(urls, fmt=plistlib.FMT_BINARY), urls), (b"junk", [])):
+            subprocess.run(["xattr", "-wx", "com.apple.metadata:kMDItemWhereFroms", value.hex(),
+                            str(self.watch / "a.zip")], check=True)
+            self.assertEqual(megaup.recorded_sources(self.watch / "a.zip"), expected)
 
 
 @unittest.skipUnless(shutil.which("unar"), "needs unar")
@@ -365,9 +562,9 @@ class ArchiveTests(QueueCase):
     def test_browser_saving_straight_to_output(self):
         self.output = self.watch
         queue = self.download({"m.rar": rar5([("movie.bin", MOVIE)])[0]})
-        queue.active = [A]  # The extracted file must not be offered as a download.
+        queue.active = {A: 0}  # The extracted file must not be offered as a download.
         self.scan(queue)
-        self.assertEqual(self.questions, [])
+        self.assertEqual(queue.questions, [])
         self.assertEqual(self.left(), ["movie.bin"])
 
 

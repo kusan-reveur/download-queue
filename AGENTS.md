@@ -3,8 +3,26 @@
 - `megaup.py` is the whole tool (standard library only, must run on macOS's
   Python 3.9). `test_megaup.py` covers it without network or browser, and
   writes its own small RAR files because macOS has no RAR creator.
+- It started as a MegaUp tool, hence the name, but accepts links from any site.
 - Usage is in `README.md`. `urls.txt` is the user's link list and is ignored by
   git, like `downloads/`.
+
+## Recognising downloads
+
+- `Queue.decide()` has the rules. Time is the basis because it works in every
+  browser; name and source site confirm it or raise a doubt. Ask when in doubt.
+- The user often has other downloads running. Never touch what was in the folder
+  or in progress at the start, unless the user says yes in `adopt()`.
+- `Queue.look()` follows a download through the browser's rename by inode, with
+  its final name as a fallback. That keeps the real start time.
+- Partial files: Chrome and Brave `name.crdownload` or `Unconfirmed 123.crdownload`,
+  Firefox `name.random.zip.part`, Safari a `name.download` folder.
+- Seen on this Mac with Safari 27.2: the `.download` folder already carries the
+  `kMDItemWhereFroms` attribute, `[file address, page's site]`. For a MegaUp file
+  the page's site is `download.megaup.net` and the file is on another domain.
+  Brave records one entry, a site without a path.
+- `is_gone()` only contacts MegaUp. On other sites a request could use up a
+  one-time link.
 
 ## RAR extraction: do not trust unar's exit code alone
 
@@ -32,6 +50,5 @@ Both lose data silently if ignored, and both have tests:
 ## Not yet verified
 
 - A real download through a real browser. The end-to-end run used a stand-in
-  for `open`. File matching assumes links look like `/<id>/<file name>`; when
-  the saved name differs, the script asks.
+  for `open` that imitates Safari's files and attributes.
 - Compressed RAR files. The generated test files are uncompressed.
