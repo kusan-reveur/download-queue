@@ -410,7 +410,9 @@ def open_in_browser(url: str, app: str | None = None) -> None:
             command = ["open"] + (["-a", app] if app else []) + [url]
             subprocess.run(command, capture_output=True, text=True, check=True)
         elif app:
-            subprocess.Popen([app, url], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            # On its own, so that it does not lock this folder on Windows or close with Ctrl-C on Linux.
+            subprocess.Popen([app, url], cwd=Path.home(), start_new_session=True, stdin=subprocess.DEVNULL,
+                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         elif not webbrowser.open(url):
             raise SystemExit("Could not open a browser.")
     except (OSError, subprocess.CalledProcessError) as error:

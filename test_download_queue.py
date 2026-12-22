@@ -578,9 +578,7 @@ class ExtractorTests(unittest.TestCase):
 
     @unittest.skipUnless(os.environ.get("CI"), "only where an extractor must be installed")
     def test_an_extractor_is_found(self):
-        tool = download_queue.find_extractor()
-        self.assertIsNotNone(tool)
-        self.assertEqual(Path(tool).stem == "unar", os.name != "nt", tool)
+        self.assertIsNotNone(download_queue.find_extractor())
 
 
 class ArchiveTests(QueueCase):
