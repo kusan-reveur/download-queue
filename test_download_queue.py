@@ -8,7 +8,7 @@ import zlib
 from pathlib import Path
 from unittest import mock
 
-import megaup
+import download_queue
 
 A = "https://megaup.net/abc123/My_File.part1.rar"
 B = "https://megaup.net/def456/Other+File.zip"
@@ -85,7 +85,7 @@ EVEN = [("one.txt", b"first file"), ("two.txt", b"other file")]
 class LinkTests(unittest.TestCase):
     def test_parse_links(self):
         text = f"\ufeff{A}\n\n# note\n {B} \r\n{A}\nHTTP://example.com\nfile:///etc/passwd\n-a\nhttps://\nhttps://a.com/x https://b.com/y\n"
-        links, bad = megaup.parse_links(text)
+        links, bad = download_queue.parse_links(text)
         self.assertEqual(links, [A, B, "HTTP://example.com"])
         self.assertEqual(bad, ["file:///etc/passwd", "-a", "https://", "https://a.com/x https://b.com/y"])
 
@@ -100,11 +100,11 @@ class LinkTests(unittest.TestCase):
             "https://host.com/index.html": None,
             "https://host.com": None,
         }.items():
-            self.assertEqual(megaup.expected_name(url), name, url)
+            self.assertEqual(download_queue.expected_name(url), name, url)
 
     def test_name_fit(self):
         def fit(wanted, name):
-            return megaup.name_fit("https://host.com/" + wanted, name)
+            return download_queue.name_fit("https://host.com/" + wanted, name)
         for wanted, name, result in [
             ("My_File.part1.rar", "my file.part1 (2).rar", "same"),
             ("Movie.zip", "Movie-2.zip", "similar"),  # Safari's duplicate
@@ -119,14 +119,14 @@ class LinkTests(unittest.TestCase):
             self.assertEqual(fit(wanted, name), result, (wanted, name))
 
     def test_same_site(self):
-        self.assertTrue(megaup.same_site("https://megaup.net/x", "https://download.megaup.net/"))
-        self.assertFalse(megaup.same_site("https://megaup.net/x", "https://evilmegaup.net/"))
-        self.assertFalse(megaup.same_site("https://a.co.uk/", "https://b.co.uk/"))
-        self.assertFalse(megaup.same_site("https://10.0.0.1/", "https://9.9.0.1/"))
+        self.assertTrue(download_queue.same_site("https://megaup.net/x", "https://download.megaup.net/"))
+        self.assertFalse(download_queue.same_site("https://megaup.net/x", "https://evilmegaup.net/"))
+        self.assertFalse(download_queue.same_site("https://a.co.uk/", "https://b.co.uk/"))
+        self.assertFalse(download_queue.same_site("https://10.0.0.1/", "https://9.9.0.1/"))
 
     def test_only_megaup_is_asked_about_deleted_files(self):
-        with mock.patch.object(megaup.urllib.request, "urlopen", side_effect=AssertionError):
-            self.assertFalse(megaup.is_gone("https://example.com/one-time-link"))
+        with mock.patch.object(download_queue.urllib.request, "urlopen", side_effect=AssertionError):
+            self.assertFalse(download_queue.is_gone("https://example.com/one-time-link"))
 
 
 class QueueCase(unittest.TestCase):
@@ -145,7 +145,7 @@ class QueueCase(unittest.TestCase):
             self.questions.append(question)
             return self.answers.pop(0) if self.answers else ""
         options.setdefault("gone", lambda url: False)
-        return megaup.Queue(links, self.watch, self.output, opener=self.opened.append,
+        return download_queue.Queue(links, self.watch, self.output, opener=self.opened.append,
                             notifier=lambda message: None, asker=asker, clock=lambda: self.now,
                             sources=lambda path: self.sources.get(path.name, []), **options)
 
@@ -215,10 +215,19 @@ class QueueTests(QueueCase):
         self.assertEqual((self.output / "My_File.part1 (1).rar").read_text(), "new")
 
     def test_rerun_skips_finished_links(self):
-        megaup.save_state(self.output / megaup.STATE_NAME, {A: "My_File.part1.rar"})
+        download_queue.save_state(self.output / download_queue.STATE_NAME, {A: "My_File.part1.rar"})
         queue = self.queue([A, B])
         queue.fill()
         self.assertEqual(self.opened, [B])
+
+    def test_record_from_before_the_rename_is_kept(self):
+        old = self.output / ".megaup-done.json"
+        old.write_text('{"%s": "My_File.part1.rar"}' % A)
+        queue = self.queue([A, B])
+        queue.fill()
+        self.assertEqual(self.opened, [B])
+        self.assertEqual(self.queue([A, B]).done, {A: "My_File.part1.rar"})
+        self.assertFalse(old.exists())
 
     def test_deleted_links_are_reported_not_opened(self):
         queue = self.queue([A, B], gone=lambda url: url == A)
@@ -263,7 +272,7 @@ class IdentifyTests(QueueCase):
 
     def test_long_after_opening_asks(self):
         queue = self.start([self.X])
-        self.now += megaup.START_WINDOW
+        self.now += download_queue.START_WINDOW
         self.drop("whatever.zip")
         self.scan(queue)
         self.assertEqual(self.asked(queue), [("whatever.zip", [self.X])])
@@ -419,11 +428,11 @@ class IdentifyTests(QueueCase):
     def test_reading_recorded_sources(self):
         urls = ["https://cdn.net/f?token=1", "https://download.megaup.net/"]
         self.drop("a.zip")
-        self.assertEqual(megaup.recorded_sources(self.watch / "a.zip"), [])
+        self.assertEqual(download_queue.recorded_sources(self.watch / "a.zip"), [])
         for value, expected in ((plistlib.dumps(urls, fmt=plistlib.FMT_BINARY), urls), (b"junk", [])):
             subprocess.run(["xattr", "-wx", "com.apple.metadata:kMDItemWhereFroms", value.hex(),
                             str(self.watch / "a.zip")], check=True)
-            self.assertEqual(megaup.recorded_sources(self.watch / "a.zip"), expected)
+            self.assertEqual(download_queue.recorded_sources(self.watch / "a.zip"), expected)
 
 
 @unittest.skipUnless(shutil.which("unar"), "needs unar")
@@ -442,7 +451,7 @@ class ArchiveTests(QueueCase):
         return queue
 
     def left(self):
-        return sorted(p.name for p in self.output.iterdir() if p.name != megaup.STATE_NAME)
+        return sorted(p.name for p in self.output.iterdir() if p.name != download_queue.STATE_NAME)
 
     def parts(self, contents, pattern="m.part{}.rar"):
         return {pattern.format(i): data for i, data in enumerate(contents, 1)}
@@ -465,7 +474,7 @@ class ArchiveTests(QueueCase):
             with self.subTest(make.__name__):
                 files = self.parts(make([(f"{make.__name__}.bin", MOVIE)], 11), make.__name__ + ".part{}.rar")
                 backwards = dict(reversed(list(files.items())))
-                with mock.patch.object(megaup, "extract", wraps=megaup.extract) as extract:
+                with mock.patch.object(download_queue, "extract", wraps=download_queue.extract) as extract:
                     queue = self.download(backwards)
                 self.assertEqual(extract.call_count, 1)
                 self.assertEqual((self.output / f"{make.__name__}.bin").read_bytes(), MOVIE)
@@ -544,7 +553,7 @@ class ArchiveTests(QueueCase):
         self.assertEqual(sorted(p.name for p in self.output.parent.iterdir()), ["output", "watch"])
 
     def test_interrupted_extraction_keeps_the_archive(self):
-        with mock.patch.object(megaup, "extract", side_effect=KeyboardInterrupt):
+        with mock.patch.object(download_queue, "extract", side_effect=KeyboardInterrupt):
             queue = self.queue(["https://megaup.net/id0/m.rar"])
             queue.fill()
             (self.watch / "m.rar").write_bytes(rar5(EVEN)[0])
@@ -554,7 +563,7 @@ class ArchiveTests(QueueCase):
         self.assertIn("interrupted", queue.kept["m.rar"])
 
     def test_without_unar(self):
-        with mock.patch.object(megaup.shutil, "which", return_value=None):
+        with mock.patch.object(download_queue.shutil, "which", return_value=None):
             queue = self.download({"m.rar": rar5(EVEN)[0]})
         self.assertEqual(self.left(), ["m.rar"])
         self.assertIn("not installed", queue.kept["m.rar"])

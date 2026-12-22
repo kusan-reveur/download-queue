@@ -1,9 +1,11 @@
 # Notes for the next session
 
-- `megaup.py` is the whole tool (standard library only, must run on macOS's
-  Python 3.9). `test_megaup.py` covers it without network or browser, and
+- `download_queue.py` is the whole tool (standard library only, must run on macOS's
+  Python 3.9). `test_download_queue.py` covers it without network or browser, and
   writes its own small RAR files because macOS has no RAR creator.
-- It started as a MegaUp tool, hence the name, but accepts links from any site.
+- It started as a MegaUp tool (`megaup.py`) but accepts links from any site. The
+  record of finished links, `.download-queue.json` in the output folder, was
+  called `.megaup-done.json`; `load_state()` renames an old one.
 - Usage is in `README.md`. `urls.txt` is the user's link list and is ignored by
   git, like `downloads/`.
 

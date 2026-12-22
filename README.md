@@ -5,7 +5,7 @@ You start each download in your own browser, including any check the site has fo
 people (such as MegaUp's Cloudflare check). The script does the rest.
 
 ```bash
-python3 megaup.py urls.txt downloads
+python3 download_queue.py urls.txt downloads
 ```
 
 `urls.txt` has one link per line, from any website. Blank lines and lines

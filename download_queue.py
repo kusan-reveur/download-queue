@@ -31,7 +31,8 @@ START_WINDOW = 10 * 60  # A download starting this soon after its link opened ne
 RENAME_SECONDS = 60  # How long to remember a partial file that disappears while it is being renamed.
 PARTIAL_SUFFIXES = (".crdownload", ".part", ".download")  # Chrome and others, Firefox, Safari
 PAGE_SUFFIXES = (".html", ".htm", ".php", ".asp", ".aspx", ".jsp")
-STATE_NAME = ".megaup-done.json"
+STATE_NAME = ".download-queue.json"
+OLD_STATE_NAME = ".megaup-done.json"  # Used until the script was renamed.
 HELP = "Commands: s = skip, r = reopen (add a number for a specific link), q = quit"
 
 
@@ -124,7 +125,7 @@ def is_gone(url: str) -> bool:
     """
     if not is_megaup(url):
         return False
-    request = urllib.request.Request(url, headers={"User-Agent": "megaup-queue/1.0"})
+    request = urllib.request.Request(url, headers={"User-Agent": "download-queue/1.0"})
     try:
         with urllib.request.urlopen(request, timeout=20):
             return False
@@ -214,6 +215,9 @@ def move_without_overwriting(source: Path, folder: Path) -> Path:
 
 
 def load_state(path: Path) -> dict[str, str]:
+    old = path.with_name(OLD_STATE_NAME)
+    if old.exists() and not path.exists():
+        old.rename(path)
     return json.loads(path.read_text("utf-8")) if path.exists() else {}
 
 
@@ -300,7 +304,7 @@ def extract(title: str, parts: dict[int, str], output: Path) -> tuple[Path | Non
     """Extract a complete set. Return (what was created, "") or (None, reason)."""
     folder_name = re.sub(r"(\.part\*)?\.rar$", "", title)
     temporary = Path(tempfile.mkdtemp(prefix=".extracting-", dir=output))
-    links = Path(tempfile.mkdtemp(prefix="megaup-"))
+    links = Path(tempfile.mkdtemp(prefix="download-queue-"))
     try:
         # unar only finds parts whose numbers have equally many digits: from
         # part1.rar it stops at part9.rar, sometimes without an error. So give
