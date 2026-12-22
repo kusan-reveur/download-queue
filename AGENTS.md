@@ -29,6 +29,18 @@
 - `is_gone()` only contacts MegaUp. On other sites a request could use up a
   one-time link.
 
+## Progress line and warnings
+
+- In `Queue`, print with `self.say()`, never `print()`, or the message mixes with
+  the live line. The line is only shown in a real terminal, and not while a
+  question is open.
+- The full size comes from `DownloadEntryProgressTotalToLoad` in the `Info.plist`
+  of Safari's `.download` folder. If it is missing, only size and speed appear.
+- A gap in the measurements (sleep, a long extraction) restarts the 2 minutes, so
+  it causes no false warning.
+- One download at a time is deliberate: most sites allow only one, so the next
+  link opens when the last one has finished. `--tabs` is there for other sites.
+
 ## RAR extraction: do not trust the exit code alone
 
 Archives are deleted after extraction, so silent failures lose data. The archive
@@ -60,6 +72,7 @@ tests run with every extractor that is installed.
 - Virus scanners and browsers can hold a finished file for a moment:
   `patiently()` retries, and `finish()` tries again on the next round.
 - The source site is in the `Zone.Identifier` stream of a file.
+- `start-windows.bat` needs CRLF line endings; `.gitattributes` keeps them.
 
 ## Why it is not fully unattended (checked 2026-12-22)
 
@@ -78,4 +91,7 @@ tests run with every extractor that is installed.
 - Real browsers on Windows and Linux. The tests imitate their files.
 - Recognising a real download by time or source. An earlier version, which went
   by name only, has finished real downloads on macOS.
+- The percentage with a real Safari download. The key name comes from other
+  tools that read Safari's files, and the tests imitate the folder.
+- Double-clicking the launchers. The tests run them directly.
 - Compressed RAR files. The generated test files are uncompressed.

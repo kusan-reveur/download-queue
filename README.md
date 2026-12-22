@@ -12,13 +12,18 @@ Works on macOS, Windows and Linux with Python 3.9 or newer.
 
 ## Use
 
-Put your links in `urls.txt`, one per line, and run:
+Put your links in `urls.txt`, one per line. Then double-click `start-mac.command`
+or `start-windows.bat`, or run this in a terminal:
 
 ```bash
 python3 download_queue.py
 ```
 
-On Windows, use `py download_queue.py`.
+In a Windows terminal, use `py download_queue.py`.
+
+If you downloaded this as a ZIP file, your system may block the double-click the
+first time. On macOS, allow it under System Settings > Privacy & Security > Open
+Anyway. On Windows, choose More info > Run anyway.
 
 The files end up in a `downloads` folder. To use other names:
 `python3 download_queue.py my-links.txt my-folder`. Blank lines and lines
@@ -31,6 +36,11 @@ For each link the script:
 3. recognises the download you start and waits until it is finished
 4. moves it to the output folder, never overwriting, and opens the next link
 5. extracts RAR files and deletes the archives (or keeps them, with `--keep`)
+
+The last line shows the size, the speed and how many links are done. In Safari it
+also shows the percentage and the time left; other browsers do not tell the full
+size. If a download has not grown for 2 minutes, or disappears because it was
+cancelled, the script notifies you.
 
 While it runs, type `s` to skip, `r` to reopen the page or `q` to quit. Run the
 same command again to continue where you stopped.

@@ -226,6 +226,78 @@ class CommandLineTests(unittest.TestCase):
             self.assertEqual((result.returncode, result.stderr), (0, ""))
 
 
+    def test_launchers(self):
+        with tempfile.TemporaryDirectory(prefix="with space ") as folder:
+            name = "start-windows.bat" if os.name == "nt" else "start-mac.command"
+            source = Path(download_queue.__file__).resolve().parent
+            for file in ("download_queue.py", name):
+                shutil.copy(source / file, folder)
+            Path(folder, "urls.txt").write_text(A)
+            Path(folder, "downloads").mkdir()
+            download_queue.save_state(Path(folder, "downloads", download_queue.STATE_NAME), {A: "done.zip"})
+            result = subprocess.run([str(Path(folder, name)), "--watch", folder], cwd=Path.home(),
+                                    stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=30,
+                                    env=self.environment(folder))
+            self.assertIn("1 of 1 downloaded", result.stdout, result.stderr)
+            self.assertNotIn("Python is missing", result.stdout)
+
+    @unittest.skipIf(os.name == "nt", "needs a Unix terminal")
+    def test_live_line_in_a_terminal(self):
+        import fcntl
+        import pty
+        import struct
+        import termios
+        with tempfile.TemporaryDirectory() as folder:
+            watch = Path(folder, "watch")
+            watch.mkdir()
+            Path(folder, "urls.txt").write_text("https://one.com/First.zip\n")
+            ours, theirs = pty.openpty()
+            fcntl.ioctl(theirs, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 80, 0, 0))
+            process = subprocess.Popen(
+                [sys.executable, str(Path(download_queue.__file__).resolve()), "--watch", str(watch),
+                 "--browser", sys.executable],
+                cwd=folder, env=self.environment(folder), stdin=theirs, stdout=theirs, stderr=theirs)
+            os.close(theirs)
+            timer = threading.Timer(30, process.kill)
+            timer.start()
+            seen = ""
+
+            def wait_for(text):
+                nonlocal seen
+                while text not in seen:
+                    try:
+                        data = os.read(ours, 4096)
+                    except OSError:  # Linux, when the program has ended.
+                        data = b""
+                    self.assertTrue(data, f"never printed {text!r}: {seen!r}")
+                    seen += data.decode()
+
+            try:
+                wait_for("\rWaiting for you to start 1 | 0 of 1 done")
+                partial = watch / "First.zip.crdownload"
+                partial.write_bytes(bytes(2_000_000))
+                wait_for("First.zip: 2 MB | 0 of 1 done")
+                partial.write_bytes(bytes(5_000_000))
+                wait_for("First.zip: 5 MB, ")
+                partial.rename(watch / "First.zip")
+                wait_for("1 of 1 downloaded")
+            finally:
+                timer.cancel()
+                process.kill()
+                process.wait()
+                os.close(ours)
+            # Replay what the terminal showed: no message may be mixed with the live line.
+            lines = []
+            for line in seen.replace("\r\n", "\n").split("\n"):
+                shown = ""
+                for text in line.split("\r"):
+                    shown = text + shown[len(text):]
+                lines.append(shown.rstrip())
+            self.assertIn("[1/1] First.zip: downloading First.zip", lines)
+            self.assertTrue(any(line.startswith("[1/1] First.zip: saved as ") for line in lines), lines)
+            self.assertFalse([line for line in lines if "done" in line and "already done" not in line], lines)
+
+
 class QueueCase(unittest.TestCase):
     def setUp(self):
         temporary = tempfile.TemporaryDirectory()
@@ -353,6 +425,129 @@ class QueueTests(QueueCase):
         self.scan(queue)
         self.assertEqual(queue.done, {A: "My_File.part1.rar"})
         self.assertEqual(queue.questions, [])
+
+
+class ProgressTests(QueueCase):
+    def setUp(self):
+        super().setUp()
+        self.messages = []
+
+    def start(self, links=(A,), tabs=1):
+        queue = self.queue(list(links), tabs=tabs)
+        queue.notifier = self.messages.append
+        queue.fill()
+        self.messages.clear()
+        return queue
+
+    def wait(self, queue, seconds, grow=None):
+        for _ in range(0, seconds, 5):
+            self.now += 5
+            if grow:
+                with grow.open("ab") as file:
+                    file.write(bytes(1000))
+            queue.collect()
+
+    def safari(self, name, size, total):
+        folder = self.watch / f"{name}.download"
+        folder.mkdir()
+        (folder / name).write_bytes(bytes(size))
+        with (folder / "Info.plist").open("wb") as file:
+            plistlib.dump({"DownloadEntryProgressTotalToLoad": total}, file)
+        return folder
+
+    def test_line_with_and_without_a_full_size(self):
+        queue = self.start()
+        self.assertEqual(queue.progress(99), "Waiting for you to start 1 | 0 of 1 done")
+        folder = self.safari("My_File.part1.rar", 1_000_000, 10_000_000)
+        queue.collect()
+        self.now += 5
+        (folder / "My_File.part1.rar").write_bytes(bytes(2_000_000))
+        queue.collect()
+        self.assertEqual(queue.progress(99),
+                         "My_File.part1.rar: 2 MB of 10 MB (20%), 200 KB/s, 1 min left | 0 of 1 done")
+        (folder / "Info.plist").write_text("half writ")
+        queue.collect()
+        self.assertEqual(queue.progress(99), "My_File.part1.rar: 2 MB, 200 KB/s | 0 of 1 done")
+
+    def test_line_fits_the_window(self):
+        queue = self.start()
+        self.drop("My_File.part1.rar.crdownload")
+        self.scan(queue)
+        self.assertEqual(queue.progress(35), "My_Fil...t1.rar: 0 KB | 0 of 1 done")
+        self.assertLessEqual(len(queue.progress(20)), 20)
+        self.assertEqual(download_queue.shorten("漢字漢字漢字.rar", 11), "漢字...rar")
+
+    def test_download_without_a_name_or_link_is_shown(self):
+        queue = self.start([A, B], tabs=2)
+        self.drop("Unconfirmed 1.crdownload")
+        self.scan(queue)
+        self.assertEqual(queue.progress(99), "download: 0 KB | waiting for you to start 1 | 0 of 2 done")
+
+    def test_downloads_that_are_not_ours_are_not_shown(self):
+        self.drop("Other.zip.crdownload")
+        queue = self.start()
+        self.wait(queue, 300)
+        self.assertEqual(queue.progress(99), "Waiting for you to start 1 | 0 of 1 done")
+        self.assertEqual(self.messages, [])
+
+    def test_stopped_download_is_reported_once(self):
+        queue = self.start()
+        partial = self.watch / "My_File.part1.rar.crdownload"
+        self.wait(queue, 300, grow=partial)
+        self.assertEqual(self.messages, [])
+        self.wait(queue, 115)
+        self.assertEqual(self.messages, [])
+        self.wait(queue, 300)
+        self.assertEqual(self.messages, ["Needs you: My_File.part1.rar has not grown for 2 minutes."])
+        self.assertIn(", stopped | ", queue.progress(99))
+        self.wait(queue, 5, grow=partial)
+        self.assertNotIn("stopped", queue.progress(99))
+        self.wait(queue, 200)
+        self.assertEqual(len(self.messages), 2)
+
+    def test_no_false_alarm_after_sleep_or_a_long_extraction(self):
+        queue = self.start()
+        self.drop("My_File.part1.rar.crdownload")
+        self.wait(queue, 60)
+        self.now += 3600
+        queue.collect()
+        self.wait(queue, 100)
+        self.assertEqual(self.messages, [])
+
+    def test_cancelled_download_is_reported(self):
+        queue = self.start()
+        self.drop("My_File.part1.rar.crdownload")
+        self.wait(queue, 20)
+        (self.watch / "My_File.part1.rar.crdownload").unlink()
+        self.wait(queue, 200)
+        self.assertEqual(self.messages,
+                         ["Needs you: My_File.part1.rar is no longer in the folder. Was it cancelled?"])
+        self.assertEqual(queue.progress(99), "Waiting for you to start 1 | 0 of 1 done")
+        self.drop("My_File.part1.rar")  # And starting it again still works.
+        self.scan(queue)
+        self.assertIn(A, queue.done)
+
+    def test_finished_or_restarted_download_is_not_reported_as_cancelled(self):
+        queue = self.start([A, B], tabs=2)
+        self.drop("My_File.part1.rar.crdownload")
+        self.drop("Other File.zip.crdownload")
+        self.wait(queue, 20)
+        (self.watch / "My_File.part1.rar.crdownload").rename(self.watch / "My_File.part1.rar")
+        (self.watch / "Other File.zip.crdownload").unlink()
+        self.wait(queue, 10)
+        self.drop("Other File (1).zip.crdownload", "again")
+        self.wait(queue, 100)
+        self.assertEqual((list(queue.done), self.messages), ([A], []))
+
+    def test_restart_replaces_a_stopped_download(self):
+        queue = self.start()
+        self.drop("My_File.part1.rar.crdownload")
+        self.wait(queue, 200)
+        self.assertEqual(len(self.messages), 1)
+        queue.command("r 1")
+        self.wait(queue, 200, grow=self.watch / "My_File.part1 (1).rar.crdownload")
+        self.assertIn("My_File.part1 (1).rar: ", queue.progress(99))
+        self.assertEqual(len(self.messages), 1)
 
 
 class IdentifyTests(QueueCase):

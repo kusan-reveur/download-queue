@@ -21,6 +21,7 @@ import sys
 import tempfile
 import threading
 import time
+import unicodedata
 import urllib.error
 import urllib.request
 import webbrowser
@@ -31,6 +32,8 @@ from urllib.parse import parse_qsl, unquote_plus, urlsplit
 POLL_SECONDS = 1.0
 START_WINDOW = 10 * 60  # A download starting this soon after its link opened needs no other proof.
 RENAME_SECONDS = 60  # How long to remember a partial file that disappears while it is being renamed.
+STALL_SECONDS = 2 * 60  # Report a download that has not grown for this long.
+SPEED_SECONDS = 10  # Measure the speed over this time.
 PARTIAL_SUFFIXES = (".crdownload", ".part", ".download", ".opdownload")  # Chrome and Edge, Firefox, Safari, Opera
 PAGE_SUFFIXES = (".html", ".htm", ".php", ".asp", ".aspx", ".jsp")
 STATE_NAME = ".download-queue.json"
@@ -152,7 +155,8 @@ class Item:
     name: str | None  # Final name, or None if the browser does not show it yet.
     partial: bool
     inode: int  # Stays the same when the browser renames the partial file.
-    signature: tuple[int, int]
+    signature: tuple[int, int]  # Size and time of the last change.
+    total: int | None = None  # Full size, if the browser tells.
 
 
 @dataclass(eq=False)
@@ -169,6 +173,20 @@ class Download:
     shown: bool = False
     name: str | None = None
     partial: bool = False
+    total: int | None = None
+    sizes: list[tuple[float, int]] = field(default_factory=list)  # Recent (time, size).
+    grown: float = 0.0  # When it last changed.
+    warned: bool = False  # Reported as stopped, and not changed since.
+
+
+def full_size(folder: Path) -> int | None:
+    """The full size of a download, which Safari writes in its .download folder."""
+    try:
+        with (folder / "Info.plist").open("rb") as file:
+            total = plistlib.load(file)["DownloadEntryProgressTotalToLoad"]
+        return total if isinstance(total, int) and total > 0 else None
+    except Exception:  # Missing, or being written right now. It is only for show.
+        return None
 
 
 def scan(folder: Path) -> list[Item]:
@@ -181,19 +199,19 @@ def scan(folder: Path) -> list[Item]:
         if entry.startswith(".") or (not partial and any(entry + s in entries for s in PARTIAL_SUFFIXES)):
             continue
         name: str | None = entry
-        data = path
+        data, total = path, None
         if partial:
             # Chrome starts with "Unconfirmed 123"; Firefox adds random letters.
             hidden = suffix.lower() == ".part" or re.fullmatch(r"\D+ \d+", stem)
             name = None if hidden else stem
             if (path / stem).is_file():  # Safari uses a folder.
-                data = path / stem
+                data, total = path / stem, full_size(path)
         try:
             info = data.stat()
         except FileNotFoundError:
             continue
         if partial or (path.is_file() and info.st_size):
-            items.append(Item(path, name, partial, info.st_ino, (info.st_size, info.st_mtime_ns)))
+            items.append(Item(path, name, partial, info.st_ino, (info.st_size, info.st_mtime_ns), total))
     return items
 
 
@@ -449,6 +467,66 @@ def notify(message: str) -> None:
     subprocess.run(["osascript", *arguments, message], capture_output=True)
 
 
+def size_text(size: float) -> str:
+    for unit in ("KB", "MB"):
+        size /= 1000
+        if size < 999.5:
+            return f"{size:.0f} {unit}"
+    return f"{size / 1000:.1f} GB"
+
+
+def progress_text(download: Download) -> str:
+    """Such as "1.2 GB of 4.0 GB (30%), 14 MB/s, 4 min left", as far as known."""
+    (first, before), (last, size) = download.sizes[0], download.sizes[-1]
+    total = download.total if download.total and download.total >= size else None
+    text = size_text(size)
+    if total:
+        text += f" of {size_text(total)} ({100 * size // total}%)"
+    if download.warned:
+        return text + ", stopped"
+    if size > before:
+        speed = (size - before) / (last - first)
+        text += f", {size_text(speed)}/s"
+        if total:
+            minutes = int((total - size) / speed / 60) + 1
+            text += f", {f'{minutes // 60} h ' if minutes >= 60 else ''}{minutes % 60} min left"
+    return text
+
+
+def columns(text: str) -> int:
+    """The width of a text on screen. Chinese characters, for example, take two columns."""
+    return sum(0 if unicodedata.combining(c) else 2 if unicodedata.east_asian_width(c) in "WF" else 1 for c in text)
+
+
+def shorten(text: str, width: int) -> str:
+    """Cut from the middle, because the end of a file name has the part number."""
+    if columns(text) <= width:
+        return text
+    keep = len(text)
+    while keep and columns(text[:keep // 2] + "..." + text[len(text) - (keep + 1) // 2:]) > width:
+        keep -= 1
+    return text[:keep // 2] + "..." + text[len(text) - (keep + 1) // 2:]
+
+
+class Screen:
+    """Prints messages, with one line below them that is rewritten in place."""
+
+    def __init__(self):
+        self.live = sys.stdout.isatty()  # Not when the output goes to a file.
+        self.used = 0
+
+    def say(self, *values, **options) -> None:
+        if self.used:
+            print("\r" + " " * self.used, end="\r")
+            self.used = 0
+        print(*values, **options)
+
+    def show(self, text: str) -> None:
+        if self.live:
+            print("\r" + text + " " * (self.used - columns(text)), end="", flush=True)
+            self.used = columns(text)
+
+
 class Keyboard:
     """Read typed lines without blocking, also on Windows."""
 
@@ -502,6 +580,8 @@ class Queue:
         self.opener, self.gone_check, self.notifier = opener, gone, notifier
         self.keyboard = keyboard or Keyboard()
         self.sources, self.clock = sources, clock
+        self.screen = Screen()
+        self.say = self.screen.say
         self.state_path = self.output / STATE_NAME
         self.done = load_state(self.state_path)
         self.total = len(links)
@@ -531,11 +611,11 @@ class Queue:
         while self.waiting and len(self.active) < self.tabs:
             url = self.waiting.pop(0)
             if self.check and self.gone_check(url):
-                print(f"{self.label(url)}: MegaUp says this file no longer exists")
+                self.say(f"{self.label(url)}: MegaUp says this file no longer exists")
                 self.gone.append(url)
                 continue
             self.open(url)
-            print(f"{self.label(url)}: opened, start the download in your browser")
+            self.say(f"{self.label(url)}: opened, start the download in your browser")
             self.notifier(f"Ready for you: {self.label(url)}")
 
     def open(self, url: str) -> None:
@@ -570,15 +650,36 @@ class Queue:
         for item in scan(self.watch):
             download = previous.get(item.inode) or self.vanished.get(item.name or "") or Download(started=now)
             download.name, download.partial, download.last_seen = item.name, item.partial, now
+            download.total = item.total
             self.downloads[item.inode] = download
             result.append((item, download))
-        self.vanished = {name: d for name, d in self.vanished.items()
-                         if d.partial and now - d.last_seen <= RENAME_SECONDS}
+        for name, download in list(self.vanished.items()):
+            if not download.partial:
+                del self.vanished[name]  # Finished.
+            elif now - download.last_seen > RENAME_SECONDS:
+                del self.vanished[name]
+                if download.url in self.active and not self.latest(download.url):
+                    self.report(download, "is no longer in the folder. Was it cancelled?")
         return result
 
+    def latest(self, url: str) -> Download | None:
+        """The download for a link. If there are several, the one that changed last."""
+        return max((d for d in self.downloads.values() if d.url == url), key=lambda d: d.grown, default=None)
+
+    def report(self, download: Download, problem: str) -> None:
+        self.say(f"{self.label(download.url)}: {download.name} {problem}")
+        self.say(f'  Continue in your browser, or type "r {self.numbers[download.url]}" to reopen the page.')
+        self.notifier(f"Needs you: {download.name} {problem}")
+
     def collect(self) -> None:
+        now = self.clock()
         for item, download in self.look():
             steady = download.signature == item.signature
+            download.sizes = [(at, size) for at, size in download.sizes if now - at <= SPEED_SECONDS]
+            if not steady or not download.sizes:  # No recent sizes: this script or the computer was busy or asleep.
+                download.grown = now
+            download.warned = download.warned and steady
+            download.sizes.append((now, item.signature[0]))
             download.signature = item.signature
             download.looks += 1
             if download.ignored or download.looks < 2:
@@ -590,6 +691,10 @@ class Queue:
                 self.identify(item, download)
             if download.url and not item.partial and steady:
                 self.finish(download.url, item)
+        for download in filter(None, map(self.latest, self.active)):
+            if download.partial and not download.warned and now - download.grown >= STALL_SECONDS:
+                download.warned = True
+                self.report(download, f"has not grown for {STALL_SECONDS // 60} minutes.")
         self.show_question()
 
     def identify(self, item: Item, download: Download) -> None:
@@ -603,7 +708,7 @@ class Queue:
         if url and (download.sources or not item.partial or name_fit(url, item.name) == "same"):
             download.url = url
             if item.partial:
-                print(f"{self.label(url)}: downloading {item.name}")
+                self.say(f"{self.label(url)}: downloading {item.name}")
         elif not url and candidates and (download.sources or not item.partial):
             download.asked = True
             self.questions.append((download, candidates))
@@ -639,13 +744,13 @@ class Queue:
                 if not download.shown:
                     download.shown = True
                     source = f" from {host_of(download.sources[-1])}" if download.sources else ""
-                    print(f"\n? Not sure about this download{source}: {download.name}")
+                    self.say(f"\n? Not sure about this download{source}: {download.name}")
                     if len(still_open) == 1:
-                        print(f"  Is it for {self.label(still_open[0])}? Type y or n.")
+                        self.say(f"  Is it for {self.label(still_open[0])}? Type y or n.")
                     else:
-                        print("  Which link is it for? Type the number, or n for none of them.")
+                        self.say("  Which link is it for? Type the number, or n for none of them.")
                         for url in still_open:
-                            print(f"  {self.numbers[url]} = {self.label(url)}")
+                            self.say(f"  {self.numbers[url]} = {self.label(url)}")
                     self.notifier(f"Which link is {download.name} for?")
                 return
             self.questions.pop(0)
@@ -672,19 +777,33 @@ class Queue:
         except PermissionError as error:
             if url not in self.in_use:  # Say so once, and try again every second.
                 self.in_use.add(url)
-                print(f"{self.label(url)}: finished, but it cannot be moved yet ({error.strerror})")
+                self.say(f"{self.label(url)}: finished, but it cannot be moved yet ({error.strerror})")
             return
         self.remember(target)
         self.done[url] = target.name
         save_state(self.state_path, self.done)
         self.archives_changed = True
         self.active.pop(url, None)
-        print(f"{self.label(url)}: saved as {target}")
+        self.say(f"{self.label(url)}: saved as {target}")
 
     def remember(self, target: Path) -> None:
         """Do not mistake our own output for a new download."""
         if self.watch == self.output:
             self.downloads[target.stat().st_ino] = Download(started=self.clock(), ignored=True)
+
+    def progress(self, width: int) -> str:
+        """What is going on now, in one line."""
+        running = [d for d in map(self.latest, self.active) if d]
+        to_start = len(self.active) - len(running)
+        unclear = [d for d in self.downloads.values() if d.partial and not d.url and not d.ignored]
+        end = f"{self.saved()} of {self.total} done"
+        if to_start > len(unclear):
+            end = f"waiting for you to start {to_start - len(unclear)} | " + end
+        states = [(d.name or "download", progress_text(d)) for d in running + unclear]
+        room = width - columns(end) - sum(columns(text) + len(":  | ") for _, text in states)
+        names = [shorten(name, max(room // len(states), 12)) for name, _ in states]
+        line = " | ".join([f"{name}: {text}" for name, (_, text) in zip(names, states)] + [end])
+        return shorten(line[0].upper() + line[1:] if not states else line, width)
 
     # Archives
 
@@ -710,19 +829,19 @@ class Queue:
             elif complete is None and not final:
                 self.kept[title] = "could not confirm that all parts are there"
             elif names not in self.failures:
-                print(f"{title}: extracting")
+                self.say(f"{title}: extracting")
                 self.kept[title] = "extraction was interrupted"  # Stands if you press Ctrl-C.
                 target, reason = extract(title, parts, self.output, self.extractors)
                 if target:
                     self.record_extracted(names, target)
-                    print(f"{title}: extracted to {target}")
+                    self.say(f"{title}: extracted to {target}")
                     if complete:
                         if not self.keep:
                             self.delete_archives(names)
                         del self.kept[title]
                         continue
                     reason = "extracted, but could not confirm that all parts were there"
-                print(f"{title}: archive kept, {reason}")
+                self.say(f"{title}: archive kept, {reason}")
                 self.failures[names] = reason
             if names in self.failures:
                 self.kept[title] = self.failures[names]
@@ -741,8 +860,8 @@ class Queue:
                 patiently((self.output / name).unlink)
                 deleted += 1
             except PermissionError as error:
-                print(f"Could not delete {name}: {error.strerror}")
-        print(f"Deleted {deleted} archive file{'' if deleted == 1 else 's'}")
+                self.say(f"Could not delete {name}: {error.strerror}")
+        self.say(f"Deleted {deleted} archive file{'' if deleted == 1 else 's'}")
 
     # Main loop
 
@@ -755,7 +874,7 @@ class Queue:
             return
         chosen = [u for u in self.active if len(words) < 2 or str(self.numbers[u]) == words[1]]
         if words[0] not in ("s", "r") or len(chosen) != 1:
-            print(HELP)
+            self.say(HELP)
         elif words[0] == "r":
             opened = self.active[chosen[0]]
             self.open(chosen[0])
@@ -764,15 +883,15 @@ class Queue:
         else:
             del self.active[chosen[0]]
             self.skipped.append(chosen[0])
-            print(f"{self.label(chosen[0])}: skipped")
+            self.say(f"{self.label(chosen[0])}: skipped")
 
     def run(self) -> bool:
         """Return True if every link was downloaded and every RAR extracted."""
         already = self.total - len(self.waiting)
-        print(f"{self.total} links, {already} already done. Watching {self.watch}")
-        print(HELP)
+        self.say(f"{self.total} links, {already} already done. Watching {self.watch}")
+        self.say(HELP)
         if not self.extractors:
-            print(f"RAR files will not be extracted: nothing installed that can. {INSTALL_HINT}")
+            self.say(f"RAR files will not be extracted: nothing installed that can. {INSTALL_HINT}")
         try:
             self.adopt()
             while not self.quit:
@@ -784,21 +903,26 @@ class Queue:
                     break
                 self.command(self.keyboard.line(POLL_SECONDS) or "")
                 self.collect()
+                if not self.questions:  # Leave the question as the last thing on screen.
+                    self.screen.show(self.progress(shutil.get_terminal_size().columns - 1))
         except KeyboardInterrupt:
-            print()
+            self.say()
         return self.summary()
+
+    def saved(self) -> int:
+        return self.total - len(self.active) - len(self.waiting) - len(self.skipped) - len(self.gone)
 
     def summary(self) -> bool:
         left = [*self.active, *self.waiting]
-        saved = self.total - len(left) - len(self.skipped) - len(self.gone)
-        print(f"\n{saved} of {self.total} downloaded to {self.output}")
+        saved = self.saved()
+        self.say(f"\n{saved} of {self.total} downloaded to {self.output}")
         for title, urls in (("Skipped", self.skipped), ("No longer on MegaUp", self.gone), ("Not done", left)):
             if urls:
-                print(f"{title}:", *urls, sep="\n  ")
+                self.say(f"{title}:", *urls, sep="\n  ")
         if self.kept:
-            print("RAR files kept:", *(f"{title}: {reason}" for title, reason in self.kept.items()), sep="\n  ")
+            self.say("RAR files kept:", *(f"{title}: {reason}" for title, reason in self.kept.items()), sep="\n  ")
         if saved < self.total or self.kept:
-            print("Run the same command again to retry.")
+            self.say("Run the same command again to retry.")
         self.notifier(f"Finished: {saved} of {self.total} downloaded")
         return saved == self.total and not self.kept
 
@@ -834,7 +958,8 @@ def main() -> int:
     except OSError as error:
         parser.error(str(error))
 
-    queue = Queue(links, options.watch.resolve(), options.output.resolve(), options.tabs, not options.no_check, options.keep,
+    queue = Queue(links, options.watch.resolve(), options.output.resolve(), options.tabs, not options.no_check,
+                  options.keep,
                   opener=lambda url: open_in_browser(url, options.browser))
     return 0 if queue.run() else 1
 
