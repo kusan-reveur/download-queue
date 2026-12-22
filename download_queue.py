@@ -672,8 +672,10 @@ class Queue:
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("links", type=Path, help="text file with one link per line")
-    parser.add_argument("output", type=Path, nargs="?", default=Path("downloads"), help="default: ./downloads")
+    parser.add_argument("links", type=Path, nargs="?", default=Path("urls.txt"),
+                        help="text file with one link per line (default: urls.txt)")
+    parser.add_argument("output", type=Path, nargs="?", default=Path("downloads"),
+                        help="folder for the finished files (default: downloads)")
     parser.add_argument("--watch", type=Path, default=Path.home() / "Downloads",
                         help="folder your browser saves to (default: ~/Downloads)")
     parser.add_argument("--browser", help='browser to use, e.g. "Brave Browser" (default: your default browser)')
@@ -682,17 +684,21 @@ def main() -> int:
     options = parser.parse_args()
     if options.tabs < 1:
         parser.error("--tabs must be at least 1")
+    if os.name == "nt":
+        parser.error("Windows is not supported yet")
+    if not options.links.exists():
+        parser.error(f"{options.links} not found. Create it with one link per line.")
 
     try:
         links, bad = parse_links(options.links.read_text("utf-8"))
+        for line in bad:
+            print(f"Ignoring, not a web link: {line}")
+        if not links:
+            parser.error(f"no links in {options.links}. Add one per line.")
         os.listdir(options.watch)
         options.output.mkdir(parents=True, exist_ok=True)
     except OSError as error:
         parser.error(str(error))
-    for line in bad:
-        print(f"Ignoring, not a web link: {line}")
-    if not links:
-        parser.error(f"no links in {options.links}")
 
     queue = Queue(links, options.watch.resolve(), options.output.resolve(), options.tabs, not options.no_check,
                   opener=lambda url: open_in_browser(url, options.browser))

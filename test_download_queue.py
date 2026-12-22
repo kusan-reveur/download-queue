@@ -129,6 +129,30 @@ class LinkTests(unittest.TestCase):
             self.assertFalse(download_queue.is_gone("https://example.com/one-time-link"))
 
 
+class CommandLineTests(unittest.TestCase):
+    def run_in(self, folder, *arguments):
+        script = Path(download_queue.__file__).resolve()
+        return subprocess.run([sys.executable, str(script), "--watch", str(folder), *arguments], cwd=folder,
+                              stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=20)
+
+    def test_defaults(self):
+        with tempfile.TemporaryDirectory() as folder:
+            result = self.run_in(folder)
+            self.assertEqual(result.returncode, 2)
+            self.assertIn("urls.txt not found", result.stderr)
+
+            Path(folder, "urls.txt").touch()
+            self.assertIn("no links in urls.txt", self.run_in(folder).stderr)
+            self.assertFalse(Path(folder, "downloads").exists())
+
+            Path(folder, "urls.txt").write_text(A)
+            Path(folder, "downloads").mkdir()
+            download_queue.save_state(Path(folder, "downloads", download_queue.STATE_NAME), {A: "done.zip"})
+            with mock.patch.dict("os.environ", {"PATH": ""}):  # No real notification.
+                result = self.run_in(folder)
+            self.assertIn("1 of 1 downloaded", result.stdout, result.stderr)
+
+
 class QueueCase(unittest.TestCase):
     def setUp(self):
         temporary = tempfile.TemporaryDirectory()

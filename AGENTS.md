@@ -13,13 +13,13 @@
 
 - `Queue.decide()` has the rules. Time is the basis because it works in every
   browser; name and source site confirm it or raise a doubt. Ask when in doubt.
-- The user often has other downloads running. Never touch what was in the folder
-  or in progress at the start, unless the user says yes in `adopt()`.
+- People often have other downloads running. Never touch what was in the folder
+  or in progress at the start, unless they say yes in `adopt()`.
 - `Queue.look()` follows a download through the browser's rename by inode, with
   its final name as a fallback. That keeps the real start time.
 - Partial files: Chrome and Brave `name.crdownload` or `Unconfirmed 123.crdownload`,
   Firefox `name.random.zip.part`, Safari a `name.download` folder.
-- Seen on this Mac with Safari 27.2: the `.download` folder already carries the
+- Seen with Safari 27.2 on macOS: the `.download` folder already carries the
   `kMDItemWhereFroms` attribute, `[file address, page's site]`. For a MegaUp file
   the page's site is `download.megaup.net` and the file is on another domain.
   Brave records one entry, a site without a path.
@@ -49,7 +49,17 @@ Both lose data silently if ignored, and both have tests:
   files "in the currently authorised account". If MegaUp support confirms it
   works, add it as a second mode, with keys read from the environment.
 
+## Windows
+
+Not supported; the script says so and stops. It would need:
+
+- `read_commands()`: `select` cannot wait for the keyboard on Windows.
+- `extract()`: symbolic links need special rights there, and `unar` is hard to
+  get, so probably 7-Zip or UnRAR. Check again how those treat missing parts.
+
 ## Not yet verified
+
+- Linux.
 
 - A real download through a real browser. The end-to-end run used a stand-in
   for `open` that imitates Safari's files and attributes.

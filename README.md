@@ -4,13 +4,19 @@ Works through a text file of download links and collects the files in one folder
 You start each download in your own browser, including any check the site has for
 people (such as MegaUp's Cloudflare check). The script does the rest.
 
+Put your links in `urls.txt`, one per line, and run:
+
 ```bash
-python3 download_queue.py urls.txt downloads
+python3 download_queue.py
 ```
 
-`urls.txt` has one link per line, from any website. Blank lines and lines
-starting with `#` are ignored. It needs Python 3.9 or newer on macOS or Linux,
-and `unar` to extract RAR files (`brew install unar`).
+The files end up in a `downloads` folder next to it. To use other names:
+`python3 download_queue.py my-links.txt my-folder`. Links can be from any
+website. Blank lines and lines starting with `#` are ignored.
+
+It needs Python 3.9 or newer, and `unar` to extract RAR files
+(`brew install unar`). It is tested on macOS. Linux should work but is untested,
+and Windows is not supported yet.
 
 For each link the script:
 
