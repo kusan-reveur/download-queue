@@ -12,6 +12,19 @@
 - GitHub runs the tests on Windows, Linux and macOS (`.github/workflows`). With
   `CI` set, a test checks that an extractor was found, so none is skipped unseen.
 
+## Releases
+
+The README links to `download-queue.zip` in the latest release, so every release
+needs a file with that name. Build it from the tag with `git archive`, never from
+the folder: that keeps the author's own `urls.txt` out and the launcher
+executable. Push `main` and let GitHub's tests pass first.
+
+```bash
+git tag v1.1 && git push origin v1.1
+git archive --format=zip --prefix=download-queue/ -o /tmp/download-queue.zip v1.1 README.md LICENSE download_queue.py start-mac.command start-windows.bat urls.txt
+gh release create v1.1 /tmp/download-queue.zip --verify-tag --title "Download queue 1.1" --notes "What changed"
+```
+
 ## Recognising downloads
 
 - `Queue.decide()` has the rules. Time is the basis because it works in every

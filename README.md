@@ -10,6 +10,15 @@ such checks for you.
 
 Works on macOS, Windows and Linux with Python 3.9 or newer.
 
+## Install
+
+1. Download
+   [download-queue.zip](https://github.com/kusan-reveur/download-queue/releases/latest/download/download-queue.zip)
+   and unzip it.
+2. If you do not have Python, install it from
+   [python.org](https://www.python.org/downloads/).
+3. To extract RAR files, install one more program. See [RAR files](#rar-files).
+
 ## Use
 
 Put your links in `urls.txt`, one per line. Then double-click `start-mac.command`
@@ -21,9 +30,9 @@ python3 download_queue.py
 
 In a Windows terminal, use `py download_queue.py`.
 
-If you downloaded this as a ZIP file, your system may block the double-click the
-first time. On macOS, allow it under System Settings > Privacy & Security > Open
-Anyway. On Windows, choose More info > Run anyway.
+Your system may block the double-click the first time. On macOS, allow it under
+System Settings > Privacy & Security > Open Anyway. On Windows, choose More info >
+Run anyway.
 
 The files end up in a `downloads` folder. To use other names:
 `python3 download_queue.py my-links.txt my-folder`. Blank lines and lines
