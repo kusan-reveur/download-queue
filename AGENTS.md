@@ -6,8 +6,11 @@
 - It started as a MegaUp tool (`megaup.py`) but accepts links from any site. The
   record of finished links, `.download-queue.json` in the output folder, was
   called `.megaup-done.json`; `load_state()` renames an old one.
-- Usage is in `README.md`. `urls.txt` is the user's link list and is ignored by
-  git, like `downloads/`.
+- Usage is in `README.md`. `urls.txt` is in the repository but must stay empty
+  there: it is where people put their own links. The author's copy has
+  `git update-index --skip-worktree urls.txt` set, so edits do not show up.
+- GitHub runs the tests on Windows, Linux and macOS (`.github/workflows`). With
+  `CI` set, a test checks that an extractor was found, so none is skipped unseen.
 
 ## Recognising downloads
 
@@ -26,16 +29,28 @@
 - `is_gone()` only contacts MegaUp. On other sites a request could use up a
   one-time link.
 
-## RAR extraction: do not trust unar's exit code alone
+## RAR extraction: do not trust the exit code alone
 
-Archives are deleted after extraction, so these unar 1.10.7 behaviours matter.
-Both lose data silently if ignored, and both have tests:
+Archives are deleted after extraction, so silent failures lose data. The archive
+tests run with both unar and 7-Zip.
 
-- If the last part is missing and the split falls between two files, unar
-  reports success. `is_last_volume()` reads the end marker in the RAR file to
-  see whether another part follows.
-- With unpadded names, unar only finds `part1` to `part9`. `extract()` gives it
-  a temporary folder of links with padded names.
+- unar 1.10.7 reports success if the last part is missing and the split falls
+  between two files. `is_last_volume()` reads the end marker in the RAR file to
+  see whether another part follows. 7-Zip reports the missing part itself.
+- With unpadded names, unar only finds `part1` to `part9`. `link_parts()` gives
+  it links with padded names.
+- Homebrew's `p7zip` and `sevenzip` both leave out the RAR decoder. They open RAR
+  files but cannot unpack compressed ones. `find_extractor()` checks for the
+  decoder in the output of `7z i` and otherwise uses unar.
+
+## Windows
+
+- `Keyboard` reads in a thread, because `select` cannot wait for the keyboard.
+- Symbolic links need special rights, so `link_parts()` falls back to hard links,
+  then to the original names.
+- Virus scanners and browsers can hold a finished file for a moment:
+  `patiently()` retries, and `finish()` tries again on the next round.
+- The source site is in the `Zone.Identifier` stream of a file.
 
 ## Why it is not fully unattended (checked 2026-12-22)
 
@@ -49,18 +64,9 @@ Both lose data silently if ignored, and both have tests:
   files "in the currently authorised account". If MegaUp support confirms it
   works, add it as a second mode, with keys read from the environment.
 
-## Windows
-
-Not supported; the script says so and stops. It would need:
-
-- `read_commands()`: `select` cannot wait for the keyboard on Windows.
-- `extract()`: symbolic links need special rights there, and `unar` is hard to
-  get, so probably 7-Zip or UnRAR. Check again how those treat missing parts.
-
 ## Not yet verified
 
-- Linux.
-
-- A real download through a real browser. The end-to-end run used a stand-in
-  for `open` that imitates Safari's files and attributes.
+- Real browsers on Windows and Linux. The tests imitate their files.
+- Recognising a real download by time or source. An earlier version, which went
+  by name only, has finished real downloads on macOS.
 - Compressed RAR files. The generated test files are uncompressed.

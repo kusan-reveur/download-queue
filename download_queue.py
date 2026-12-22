@@ -12,12 +12,13 @@ import argparse
 import json
 import os
 import plistlib
+import queue
 import re
-import select
 import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import urllib.error
 import urllib.request
@@ -29,10 +30,16 @@ from urllib.parse import parse_qsl, unquote_plus, urlsplit
 POLL_SECONDS = 1.0
 START_WINDOW = 10 * 60  # A download starting this soon after its link opened needs no other proof.
 RENAME_SECONDS = 60  # How long to remember a partial file that disappears while it is being renamed.
-PARTIAL_SUFFIXES = (".crdownload", ".part", ".download")  # Chrome and others, Firefox, Safari
+PARTIAL_SUFFIXES = (".crdownload", ".part", ".download", ".opdownload")  # Chrome and Edge, Firefox, Safari, Opera
 PAGE_SUFFIXES = (".html", ".htm", ".php", ".asp", ".aspx", ".jsp")
 STATE_NAME = ".download-queue.json"
 OLD_STATE_NAME = ".megaup-done.json"  # Used until the script was renamed.
+if sys.platform == "darwin":
+    INSTALL_HINT = "Install unar: brew install unar"
+elif os.name == "nt":
+    INSTALL_HINT = "Install 7-Zip: https://www.7-zip.org or winget install 7zip.7zip"
+else:
+    INSTALL_HINT = "Install unar, for example: sudo apt install unar"
 HELP = "Commands: s = skip, r = reopen (add a number for a specific link), q = quit"
 
 
@@ -190,16 +197,31 @@ def scan(folder: Path) -> list[Item]:
 
 
 def recorded_sources(path: Path) -> list[str]:
-    """Web addresses macOS browsers record on a download: the file's and the page's."""
-    if sys.platform != "darwin":
-        return []
-    result = subprocess.run(["xattr", "-px", "com.apple.metadata:kMDItemWhereFroms", str(path)],
-                            capture_output=True, text=True)
+    """Web addresses the browser recorded on a download: the file's and the page's."""
+    values: object = []
     try:
-        values = plistlib.loads(bytes.fromhex("".join(result.stdout.split()))) if result.returncode == 0 else []
-    except (ValueError, plistlib.InvalidFileException):
-        return []
+        if sys.platform == "darwin":
+            result = subprocess.run(["xattr", "-px", "com.apple.metadata:kMDItemWhereFroms", str(path)],
+                                    capture_output=True, text=True)
+            if result.returncode == 0:
+                values = plistlib.loads(bytes.fromhex("".join(result.stdout.split())))
+        elif os.name == "nt":
+            with open(f"{path}:Zone.Identifier", encoding="utf-8", errors="replace") as file:
+                fields = dict(line.strip().partition("=")[::2] for line in file)
+            values = [fields.get("HostUrl"), fields.get("ReferrerUrl")]
+    except (OSError, ValueError, plistlib.InvalidFileException):
+        pass
     return [v for v in values if isinstance(v, str) and host_of(v)] if isinstance(values, list) else []
+
+
+def patiently(action, *arguments):
+    """On Windows, wait for a virus scanner or browser to let go of a file."""
+    for _ in range(10 if os.name == "nt" else 0):
+        try:
+            return action(*arguments)
+        except PermissionError:
+            time.sleep(0.5)
+    return action(*arguments)
 
 
 def move_without_overwriting(source: Path, folder: Path) -> Path:
@@ -210,7 +232,12 @@ def move_without_overwriting(source: Path, folder: Path) -> Path:
     while target.exists():
         target = folder / f"{source.stem} ({number}){source.suffix}"
         number += 1
-    shutil.move(str(source), str(target))
+    try:
+        patiently(shutil.move, str(source), str(target))
+    except OSError:
+        if source.is_file() and target.is_file():
+            target.unlink()  # Copied to another drive, but the original is still in use.
+        raise
     return target
 
 
@@ -224,7 +251,7 @@ def load_state(path: Path) -> dict[str, str]:
 def save_state(path: Path, done: dict[str, str]) -> None:
     temporary = path.with_name(path.name + ".tmp")
     temporary.write_text(json.dumps(done, indent=2, ensure_ascii=False), "utf-8")
-    temporary.replace(path)
+    patiently(temporary.replace, path)
 
 
 # --- RAR archives ----------------------------------------------------------
@@ -250,7 +277,7 @@ def is_last_volume(path: Path) -> bool | None:
     """Read the RAR end marker: True if no part follows, None if unreadable.
 
     This matters because unar reports success when the last part is missing and
-    the split happens to fall between two files.
+    the split happens to fall between two files. (7-Zip does notice.)
     """
     def number(data: bytes, at: int) -> tuple[int, int]:  # RAR 5 variable-length integer
         value = shift = 0
@@ -300,36 +327,76 @@ def is_last_volume(path: Path) -> bool | None:
         return None
 
 
-def extract(title: str, parts: dict[int, str], output: Path) -> tuple[Path | None, str]:
+def find_extractor() -> str | None:
+    """Return 7-Zip if it can unpack RAR files, else unar.
+
+    Homebrew and some Linux systems leave the RAR decoder out of 7-Zip. Such a
+    version opens RAR files but fails on compressed contents.
+    """
+    folders = [None] + [os.path.join(os.environ[name], "7-Zip")
+                        for name in ("ProgramFiles", "ProgramW6432") if name in os.environ]
+    for folder in folders:  # None means the usual search path.
+        for name in ("7zz", "7z"):
+            tool = shutil.which(name, path=folder)
+            if tool:
+                result = subprocess.run([tool, "i"], stdin=subprocess.DEVNULL, capture_output=True, text=True,
+                                        errors="replace")
+                if re.search(r"\b4030\d\s+Rar\d", result.stdout):  # The decoder's entry in the list
+                    return tool
+    return shutil.which("unar")
+
+
+def link_parts(title: str, parts: dict[int, str], output: Path, folders: list[Path]) -> Path:
+    """Give the parts regular names in a temporary folder. Return the first one.
+
+    unar only finds parts whose numbers have equally many digits: from part1.rar
+    it stops at part9.rar, sometimes without an error. And no tool finds
+    "name.part1 (1).rar".
+    """
+    width = len(str(max(parts)))
+    names = {}
+    for number in parts:
+        if title.endswith(".part*.rar"):
+            names[number] = f"archive.part{number:0{width}}.rar"
+        else:
+            names[number] = "archive.rar" if number == 1 else f"archive.r{number - 2:02}"
+    # Windows usually forbids symbolic links, but allows hard links on the same drive.
+    for folder, link in zip(folders, (os.symlink, os.link)):
+        try:
+            for number, name in parts.items():
+                link(output / name, folder / names[number])
+            return folder / names[1]
+        except OSError:
+            continue
+    return output / parts[1]
+
+
+def extract(title: str, parts: dict[int, str], output: Path, tool: str) -> tuple[Path | None, str]:
     """Extract a complete set. Return (what was created, "") or (None, reason)."""
-    folder_name = re.sub(r"(\.part\*)?\.rar$", "", title)
     temporary = Path(tempfile.mkdtemp(prefix=".extracting-", dir=output))
     links = Path(tempfile.mkdtemp(prefix="download-queue-"))
     try:
-        # unar only finds parts whose numbers have equally many digits: from
-        # part1.rar it stops at part9.rar, sometimes without an error. So give
-        # it links with padded names instead of the files themselves.
-        width = len(str(max(parts)))
-        for number, name in parts.items():
-            if title.endswith(".part*.rar"):
-                link = f"archive.part{number:0{width}}.rar"
-            else:
-                link = "archive.rar" if number == 1 else f"archive.r{number - 2:02}"
-            (links / link).symlink_to(output / name)
-        first = min(links.iterdir(), key=lambda link: (link.suffix != ".rar", link.name))
-        content = temporary / folder_name
-        content.mkdir()
-        result = subprocess.run(
-            ["unar", "-no-directory", "-no-recursion", "-force-rename", "-output-directory", str(content), str(first)],
-            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace")
-        if "requires a password" in result.stdout:
-            return None, "it needs a password"
+        content = temporary / "content" / re.sub(r"(\.part\*)?\.rar$", "", title)
+        content.mkdir(parents=True)
+        first = link_parts(title, parts, output, [links, temporary])
+        name = Path(tool).stem
+        if name == "unar":
+            command = [tool, "-no-directory", "-no-recursion", "-force-rename",
+                       "-output-directory", str(content), str(first)]
+        else:  # The empty -p stops it from asking for a password.
+            command = [tool, "x", "-y", "-p", "-sccUTF-8", f"-o{content}", str(first)]
+        result = subprocess.run(command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                encoding="utf-8", errors="replace")
         entries = list(content.iterdir())
         if result.returncode or not entries:
+            if re.search(r"requires a password|wrong password", result.stdout, re.IGNORECASE):
+                return None, "it needs a password"
             lines = result.stdout.replace(str(first), parts[1]).strip().splitlines() or ["no output"]
-            return None, f"unar failed: {next((line for line in lines if 'ailed' in line), lines[-1]).strip()}"
+            return None, f"{name} failed: {next((x for x in lines if re.search('ailed|ERROR', x)), lines[-1]).strip()}"
         # One file or folder goes straight to the output; more get a folder.
         return move_without_overwriting(entries[0] if len(entries) == 1 else content, output), ""
+    except OSError as error:
+        return None, str(error)
     finally:
         shutil.rmtree(temporary, ignore_errors=True)
         shutil.rmtree(links, ignore_errors=True)  # Removes the links, not the files.
@@ -338,38 +405,79 @@ def extract(title: str, parts: dict[int, str], output: Path) -> tuple[Path | Non
 # --- Desktop ---------------------------------------------------------------
 
 def open_in_browser(url: str, app: str | None = None) -> None:
-    if sys.platform == "darwin":
-        command = ["open"] + (["-a", app] if app else []) + [url]
-        result = subprocess.run(command, capture_output=True, text=True)
-        if result.returncode:
-            raise SystemExit(f"Could not open the browser: {result.stderr.strip()}")
-    elif not webbrowser.get(app).open(url):
-        raise SystemExit("Could not open a browser.")
+    try:
+        if sys.platform == "darwin":
+            command = ["open"] + (["-a", app] if app else []) + [url]
+            subprocess.run(command, capture_output=True, text=True, check=True)
+        elif app:
+            subprocess.Popen([app, url], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        elif not webbrowser.open(url):
+            raise SystemExit("Could not open a browser.")
+    except (OSError, subprocess.CalledProcessError) as error:
+        raise SystemExit(f"Could not open the browser: {getattr(error, 'stderr', None) or error}")
 
 
 def notify(message: str) -> None:
     if sys.platform != "darwin":
+        print("\a", end="", flush=True)  # A sound, or a flashing taskbar button
         return
     script = ["on run argv", 'display notification (item 1 of argv) with title "Download queue"', "end run"]
     arguments = [part for line in script for part in ("-e", line)]
     subprocess.run(["osascript", *arguments, message], capture_output=True)
 
 
-def ask(question: str) -> str:
-    try:
-        return input(question).strip().lower()
-    except EOFError:
-        return ""
+class Keyboard:
+    """Read typed lines without blocking, also on Windows."""
+
+    def __init__(self):
+        self.lines: queue.Queue[str | None] = queue.Queue()
+        self.closed = False
+        threading.Thread(target=self.read, daemon=True).start()
+
+    def read(self) -> None:
+        # Not sys.stdin: Python can crash at exit while a thread is reading it.
+        rest = b""
+        try:
+            while True:
+                data = os.read(0, 1024)
+                if not data:
+                    break
+                *lines, rest = (rest + data).split(b"\n")
+                for line in lines:
+                    self.lines.put(line.decode(errors="replace").strip())
+        except OSError:
+            pass
+        self.lines.put(None)
+
+    def line(self, seconds: float) -> str | None:
+        """Return the next line, or None if there is none in that time."""
+        if self.closed:
+            time.sleep(seconds)
+            return None
+        try:
+            line = self.lines.get(timeout=seconds)
+        except queue.Empty:
+            return None
+        self.closed = line is None
+        return line
+
+    def ask(self, question: str) -> str:
+        print(question, end="", flush=True)
+        answer = None
+        while answer is None and not self.closed:
+            answer = self.line(POLL_SECONDS)
+        return (answer or "").lower()
 
 
 # --- Queue -----------------------------------------------------------------
 
 class Queue:
     def __init__(self, links, watch, output, tabs=1, check=True, opener=open_in_browser, gone=is_gone,
-                 notifier=notify, asker=ask, sources=recorded_sources, clock=time.monotonic):
+                 notifier=notify, keyboard=None, sources=recorded_sources, clock=time.monotonic):
         self.watch, self.output = Path(watch), Path(output)
         self.tabs, self.check = tabs, check
-        self.opener, self.gone_check, self.notifier, self.asker = opener, gone, notifier, asker
+        self.opener, self.gone_check, self.notifier = opener, gone, notifier
+        self.keyboard = keyboard or Keyboard()
         self.sources, self.clock = sources, clock
         self.state_path = self.output / STATE_NAME
         self.done = load_state(self.state_path)
@@ -384,12 +492,12 @@ class Queue:
         self.questions: list[tuple[Download, list[str]]] = []  # With the links it could be for.
         for item, download in self.look():
             download.ignored = True  # Already there, finished or not: not ours.
-        self.can_extract = shutil.which("unar") is not None
+        self.extractor = find_extractor()
         self.archives_changed = True
         self.failures: dict[frozenset[str], str] = {}  # Not retried within a run.
         self.kept: dict[str, str] = {}  # Archive set -> why it was not extracted.
+        self.in_use: set[str] = set()  # Links whose file could not be moved yet.
         self.quit = False
-        self.stdin_open = True
 
     def label(self, url: str) -> str:
         return f"[{self.numbers[url]}/{self.total}] {expected_name(url) or url}"
@@ -417,7 +525,7 @@ class Queue:
             for url in list(self.waiting):
                 if item.name and name_fit(url, item.name) in ("same", "similar"):
                     state = "is downloading now" if item.partial else f"is already in {self.watch}"
-                    if self.asker(f"{self.label(url)}: {item.name} {state}. Use it? [y/N] ") != "y":
+                    if self.keyboard.ask(f"{self.label(url)}: {item.name} {state}. Use it? [y/N] ") != "y":
                         continue
                     self.waiting.remove(url)
                     download.ignored, download.url = False, url
@@ -536,7 +644,13 @@ class Queue:
         return True
 
     def finish(self, url: str, item: Item) -> None:
-        target = move_without_overwriting(item.path, self.output)
+        try:
+            target = move_without_overwriting(item.path, self.output)
+        except PermissionError as error:
+            if url not in self.in_use:  # Say so once, and try again every second.
+                self.in_use.add(url)
+                print(f"{self.label(url)}: finished, but it cannot be moved yet ({error.strerror})")
+            return
         self.remember(target)
         self.done[url] = target.name
         save_state(self.state_path, self.done)
@@ -555,7 +669,7 @@ class Queue:
         """Extract complete sets and delete their archives.
 
         Only looks at files this script downloaded. Archives are deleted only if
-        every part is there, the last one says so, and unar reported no error.
+        every part is there, the last one says so, and extraction had no errors.
         """
         self.archives_changed = False
         self.kept = {}
@@ -568,14 +682,14 @@ class Queue:
                 self.kept[title] = f"missing part {', '.join(map(str, missing))}"
             elif complete is False:
                 self.kept[title] = f"missing the parts after part {max(parts)}"
-            elif not self.can_extract:
-                self.kept[title] = "unar is not installed"
+            elif not self.extractor:
+                self.kept[title] = "nothing installed to extract it"
             elif complete is None and not final:
                 self.kept[title] = "could not confirm that all parts are there"
             elif names not in self.failures:
                 print(f"{title}: extracting")
                 self.kept[title] = "extraction was interrupted"  # Stands if you press Ctrl-C.
-                target, reason = extract(title, parts, self.output)
+                target, reason = extract(title, parts, self.output, self.extractor)
                 if target:
                     self.record_extracted(names, target)
                     print(f"{title}: extracted to {target}")
@@ -597,9 +711,14 @@ class Queue:
         save_state(self.state_path, self.done)
 
     def delete_archives(self, names: frozenset[str]) -> None:
-        for name in names:
-            (self.output / name).unlink()
-        print(f"Deleted {len(names)} archive file{'s' if len(names) > 1 else ''}")
+        deleted = 0
+        for name in sorted(names):
+            try:
+                patiently((self.output / name).unlink)
+                deleted += 1
+            except PermissionError as error:
+                print(f"Could not delete {name}: {error.strerror}")
+        print(f"Deleted {deleted} archive file{'' if deleted == 1 else 's'}")
 
     # Main loop
 
@@ -623,23 +742,13 @@ class Queue:
             self.skipped.append(chosen[0])
             print(f"{self.label(chosen[0])}: skipped")
 
-    def read_commands(self) -> None:
-        if not self.stdin_open:
-            select.select([], [], [], POLL_SECONDS)
-        elif select.select([sys.stdin], [], [], POLL_SECONDS)[0]:
-            line = sys.stdin.readline()
-            if line:
-                self.command(line)
-            else:
-                self.stdin_open = False
-
     def run(self) -> bool:
         """Return True if every link was downloaded and every RAR extracted."""
         already = self.total - len(self.waiting)
         print(f"{self.total} links, {already} already done. Watching {self.watch}")
         print(HELP)
-        if not self.can_extract:
-            print("unar is not installed, so RAR files will not be extracted (macOS: brew install unar)")
+        if not self.extractor:
+            print(f"RAR files will not be extracted: nothing installed that can. {INSTALL_HINT}")
         try:
             self.adopt()
             while not self.quit:
@@ -649,7 +758,7 @@ class Queue:
                 if not self.active:
                     self.extract_archives(final=True)
                     break
-                self.read_commands()
+                self.command(self.keyboard.line(POLL_SECONDS) or "")
                 self.collect()
         except KeyboardInterrupt:
             print()
@@ -671,6 +780,7 @@ class Queue:
 
 
 def main() -> int:
+    sys.stdout.reconfigure(errors="replace")  # Not every terminal can show every file name.
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("links", type=Path, nargs="?", default=Path("urls.txt"),
                         help="text file with one link per line (default: urls.txt)")
@@ -678,19 +788,18 @@ def main() -> int:
                         help="folder for the finished files (default: downloads)")
     parser.add_argument("--watch", type=Path, default=Path.home() / "Downloads",
                         help="folder your browser saves to (default: ~/Downloads)")
-    parser.add_argument("--browser", help='browser to use, e.g. "Brave Browser" (default: your default browser)')
+    parser.add_argument("--browser", help='browser to use instead of your default one: its name on macOS, '
+                                          'like "Brave Browser", or its program file elsewhere')
     parser.add_argument("--tabs", type=int, default=1, help="links to have open at once (default: 1)")
     parser.add_argument("--no-check", action="store_true", help="open links even if MegaUp reports them as deleted")
     options = parser.parse_args()
     if options.tabs < 1:
         parser.error("--tabs must be at least 1")
-    if os.name == "nt":
-        parser.error("Windows is not supported yet")
     if not options.links.exists():
         parser.error(f"{options.links} not found. Create it with one link per line.")
 
     try:
-        links, bad = parse_links(options.links.read_text("utf-8"))
+        links, bad = parse_links(options.links.read_text("utf-8", errors="replace"))
         for line in bad:
             print(f"Ignoring, not a web link: {line}")
         if not links:

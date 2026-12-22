@@ -1,8 +1,11 @@
+import os
 import plistlib
 import shutil
 import subprocess
 import sys
 import tempfile
+import threading
+import time
 import unittest
 import zlib
 from pathlib import Path
@@ -84,7 +87,8 @@ EVEN = [("one.txt", b"first file"), ("two.txt", b"other file")]
 
 class LinkTests(unittest.TestCase):
     def test_parse_links(self):
-        text = f"\ufeff{A}\n\n# note\n {B} \r\n{A}\nHTTP://example.com\nfile:///etc/passwd\n-a\nhttps://\nhttps://a.com/x https://b.com/y\n"
+        text = (f"\ufeff{A}\n\n# note\n {B} \r\n{A}\nHTTP://example.com\n"
+                "file:///etc/passwd\n-a\nhttps://\nhttps://a.com/x https://b.com/y\n")
         links, bad = download_queue.parse_links(text)
         self.assertEqual(links, [A, B, "HTTP://example.com"])
         self.assertEqual(bad, ["file:///etc/passwd", "-a", "https://", "https://a.com/x https://b.com/y"])
@@ -130,10 +134,23 @@ class LinkTests(unittest.TestCase):
 
 
 class CommandLineTests(unittest.TestCase):
+    def environment(self, folder):
+        """Stand-ins for the macOS commands, so that nothing really opens."""
+        environment = dict(os.environ, PYTHONIOENCODING="utf-8")
+        if sys.platform == "darwin":
+            tools = Path(folder, "tools")
+            tools.mkdir(exist_ok=True)
+            for name in ("open", "osascript"):
+                (tools / name).write_text("#!/bin/sh\n")
+                (tools / name).chmod(0o755)
+            environment["PATH"] = f"{tools}:/usr/bin:/bin"
+        return environment
+
     def run_in(self, folder, *arguments):
         script = Path(download_queue.__file__).resolve()
         return subprocess.run([sys.executable, str(script), "--watch", str(folder), *arguments], cwd=folder,
-                              stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=20)
+                              stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=20,
+                              env=self.environment(folder))
 
     def test_defaults(self):
         with tempfile.TemporaryDirectory() as folder:
@@ -148,9 +165,65 @@ class CommandLineTests(unittest.TestCase):
             Path(folder, "urls.txt").write_text(A)
             Path(folder, "downloads").mkdir()
             download_queue.save_state(Path(folder, "downloads", download_queue.STATE_NAME), {A: "done.zip"})
-            with mock.patch.dict("os.environ", {"PATH": ""}):  # No real notification.
-                result = self.run_in(folder)
+            result = self.run_in(folder)
             self.assertIn("1 of 1 downloaded", result.stdout, result.stderr)
+
+    def test_full_run(self):
+        with tempfile.TemporaryDirectory() as folder:
+            watch = Path(folder, "watch")
+            watch.mkdir()
+            Path(folder, "urls.txt").write_text("https://one.com/First.zip\nhttps://two.com/page\nhttps://three.com/x\n")
+            script = Path(download_queue.__file__).resolve()
+            process = subprocess.Popen(
+                [sys.executable, "-u", str(script), "--watch", str(watch), "--browser", sys.executable],
+                cwd=folder, env=self.environment(folder), stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                encoding="utf-8")
+            timer = threading.Timer(60, process.kill)
+            timer.start()
+            seen = []
+
+            def wait_for(text):
+                for line in process.stdout:
+                    seen.append(line)
+                    if text in line:
+                        return
+                self.fail(f"never printed {text!r}: {''.join(seen)}")
+
+            def type_line(text):
+                process.stdin.write(text + "\n")
+                process.stdin.flush()
+
+            try:
+                wait_for("First.zip: opened")
+                (watch / "First.zip").write_text("1")
+                wait_for("First.zip: saved")
+                wait_for("two.com/page: opened")
+                (watch / "Second.zip.crdownload").write_text("2")
+                time.sleep(1.5)
+                (watch / "Second.zip.crdownload").rename(watch / "Second.zip")
+                wait_for("two.com/page: saved")
+                wait_for("three.com/x: opened")
+                type_line("s")
+                wait_for("skipped")
+                process.stdout.read()
+                self.assertEqual(process.wait(), 1)
+            finally:
+                timer.cancel()
+                process.kill()
+                process.communicate()
+            names = sorted(p.name for p in Path(folder, "downloads").iterdir())
+            self.assertEqual(names, [download_queue.STATE_NAME, "First.zip", "Second.zip"])
+
+    def test_quit_while_waiting_ends_cleanly(self):
+        with tempfile.TemporaryDirectory() as folder:
+            Path(folder, "First.zip").write_text("already there")  # Asks at the start
+            Path(folder, "urls.txt").write_text("https://one.com/First.zip")
+            result = subprocess.run(
+                [sys.executable, str(Path(download_queue.__file__).resolve()), "--watch", folder],
+                cwd=folder, input="y\nq\n", capture_output=True, text=True, timeout=30,
+                env=self.environment(folder))
+            self.assertIn("1 of 1 downloaded", result.stdout, result.stderr)
+            self.assertEqual((result.returncode, result.stderr), (0, ""))
 
 
 class QueueCase(unittest.TestCase):
@@ -164,13 +237,17 @@ class QueueCase(unittest.TestCase):
         self.opened, self.questions, self.answers = [], [], []
         self.sources, self.now = {}, 0.0
 
+    def ask(self, question):
+        self.questions.append(question)
+        return self.answers.pop(0) if self.answers else ""
+
+    def line(self, seconds):
+        return None
+
     def queue(self, links, **options):
-        def asker(question):
-            self.questions.append(question)
-            return self.answers.pop(0) if self.answers else ""
         options.setdefault("gone", lambda url: False)
         return download_queue.Queue(links, self.watch, self.output, opener=self.opened.append,
-                            notifier=lambda message: None, asker=asker, clock=lambda: self.now,
+                            notifier=lambda message: None, keyboard=self, clock=lambda: self.now,
                             sources=lambda path: self.sources.get(path.name, []), **options)
 
     def drop(self, name, text="data"):
@@ -448,8 +525,27 @@ class IdentifyTests(QueueCase):
         self.scan(queue)
         self.assertEqual((len(self.questions), self.opened, queue.done), (1, [A], {}))
 
-    @unittest.skipUnless(sys.platform == "darwin", "macOS records this")
-    def test_reading_recorded_sources(self):
+    @unittest.skipUnless(os.name == "nt", "Windows records it this way")
+    def test_reading_recorded_sources_on_windows(self):
+        self.drop("a.zip")
+        self.assertEqual(download_queue.recorded_sources(self.watch / "a.zip"), [])
+        self.drop("a.zip:Zone.Identifier", "[ZoneTransfer]\nZoneId=3\nReferrerUrl=https://download.megaup.net/\n"
+                                           "HostUrl=https://cdn.net/f?token=1\n")
+        self.assertEqual(download_queue.recorded_sources(self.watch / "a.zip"),
+                         ["https://cdn.net/f?token=1", "https://download.megaup.net/"])
+
+    def test_file_still_in_use_is_moved_later(self):
+        queue = self.start([A])
+        self.drop("My_File.part1.rar")
+        with mock.patch.object(download_queue, "move_without_overwriting", side_effect=PermissionError(13, "in use")):
+            self.scan(queue)
+            queue.collect()
+        self.assertEqual((queue.done, list(queue.active)), ({}, [A]))
+        queue.collect()
+        self.assertEqual(queue.done, {A: "My_File.part1.rar"})
+
+    @unittest.skipUnless(sys.platform == "darwin", "macOS records it this way")
+    def test_reading_recorded_sources_on_macos(self):
         urls = ["https://cdn.net/f?token=1", "https://download.megaup.net/"]
         self.drop("a.zip")
         self.assertEqual(download_queue.recorded_sources(self.watch / "a.zip"), [])
@@ -459,8 +555,45 @@ class IdentifyTests(QueueCase):
             self.assertEqual(download_queue.recorded_sources(self.watch / "a.zip"), expected)
 
 
-@unittest.skipUnless(shutil.which("unar"), "needs unar")
+class ExtractorTests(unittest.TestCase):
+    def find(self, tools):
+        """tools: name -> what "name i" prints"""
+        def which(name, path=None):
+            return name if name in tools and not path else None
+
+        def run(command, **options):
+            return mock.Mock(stdout=tools[command[0]])
+
+        with mock.patch.object(download_queue.shutil, "which", side_effect=which), \
+             mock.patch.object(download_queue.subprocess, "run", side_effect=run):
+            return download_queue.find_extractor()
+
+    def test_seven_zip_needs_the_rar_decoder(self):
+        opens_only = " 0     F         Rar5     rar r00       R a r ! 1A 07 01 00\n"
+        full = opens_only + " 0  D     40305 Rar5\n"
+        self.assertEqual(self.find({"7z": full, "unar": ""}), "7z")
+        self.assertEqual(self.find({"7z": opens_only, "unar": ""}), "unar")
+        self.assertIsNone(self.find({"7z": opens_only}))
+        self.assertIsNone(self.find({}))
+
+    @unittest.skipUnless(os.environ.get("CI"), "only where an extractor must be installed")
+    def test_an_extractor_is_found(self):
+        tool = download_queue.find_extractor()
+        self.assertIsNotNone(tool)
+        self.assertEqual(Path(tool).stem == "unar", os.name != "nt", tool)
+
+
 class ArchiveTests(QueueCase):
+    tool = shutil.which("unar")
+
+    def setUp(self):
+        super().setUp()
+        if not self.tool:
+            self.skipTest("extractor not installed")
+        patch = mock.patch.object(download_queue, "find_extractor", return_value=self.tool)
+        patch.start()
+        self.addCleanup(patch.stop)
+
     def download(self, files, listed=None, final=True):
         """Finish a download of each file, then extract. Returns the queue."""
         names = listed or list(files)
@@ -548,7 +681,7 @@ class ArchiveTests(QueueCase):
                 self.setUp()
                 queue = self.download(files)
                 self.assertEqual(self.left(), sorted(files))
-                self.assertIn("unar failed", "".join(queue.kept.values()))
+                self.assertIn(" failed: ", "".join(queue.kept.values()))
 
     def test_no_end_marker_is_extracted_once_but_kept(self):
         old = rar4([("movie.bin", MOVIE)])[0][:-7]
@@ -586,11 +719,29 @@ class ArchiveTests(QueueCase):
         self.assertEqual(self.left(), ["m.rar"])
         self.assertIn("interrupted", queue.kept["m.rar"])
 
-    def test_without_unar(self):
-        with mock.patch.object(download_queue.shutil, "which", return_value=None):
+    def test_parts_without_links(self):
+        # Such as on a USB drive under Windows
+        with mock.patch.object(download_queue.os, "symlink", side_effect=OSError), \
+             mock.patch.object(download_queue.os, "link", side_effect=OSError):
+            self.download(self.parts(rar5([("movie.bin", MOVIE)], 3)))
+        self.assertEqual(self.left(), ["movie.bin"])
+
+    def test_parts_with_hard_links(self):
+        with mock.patch.object(download_queue.os, "symlink", side_effect=OSError):
+            self.download(self.parts(rar5([("movie.bin", MOVIE)], 11)))
+        self.assertEqual(self.left(), ["movie.bin"])
+
+    def test_password(self):
+        with mock.patch.object(download_queue.subprocess, "run", return_value=mock.Mock(
+                returncode=2, stdout="ERROR: Data Error in encrypted file. Wrong password? : a.txt")):
+            queue = self.download({"m.rar": rar5(EVEN)[0]})
+        self.assertEqual((self.left(), queue.kept), (["m.rar"], {"m.rar": "it needs a password"}))
+
+    def test_without_an_extractor(self):
+        with mock.patch.object(download_queue, "find_extractor", return_value=None):
             queue = self.download({"m.rar": rar5(EVEN)[0]})
         self.assertEqual(self.left(), ["m.rar"])
-        self.assertIn("not installed", queue.kept["m.rar"])
+        self.assertIn("nothing installed", queue.kept["m.rar"])
 
     def test_browser_saving_straight_to_output(self):
         self.output = self.watch
@@ -599,6 +750,11 @@ class ArchiveTests(QueueCase):
         self.scan(queue)
         self.assertEqual(queue.questions, [])
         self.assertEqual(self.left(), ["movie.bin"])
+
+
+class SevenZipArchiveTests(ArchiveTests):
+    """The same with 7-Zip. These files are not compressed, so any version will do."""
+    tool = shutil.which("7zz") or shutil.which("7z")
 
 
 if __name__ == "__main__":

@@ -1,5 +1,6 @@
 __pycache__/
 .DS_Store
-# Personal link lists and downloaded files
+# Personal link lists and downloaded files. urls.txt is included, but empty.
 /*.txt
+!/urls.txt
 /downloads/
