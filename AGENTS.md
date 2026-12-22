@@ -32,7 +32,7 @@
 ## RAR extraction: do not trust the exit code alone
 
 Archives are deleted after extraction, so silent failures lose data. The archive
-tests run with both unar and 7-Zip.
+tests run with every extractor that is installed.
 
 - unar 1.10.7 reports success if the last part is missing and the split falls
   between two files. `is_last_volume()` reads the end marker in the RAR file to
@@ -40,8 +40,16 @@ tests run with both unar and 7-Zip.
 - With unpadded names, unar only finds `part1` to `part9`. `link_parts()` gives
   it links with padded names.
 - Homebrew's `p7zip` and `sevenzip` both leave out the RAR decoder. They open RAR
-  files but cannot unpack compressed ones. `find_extractor()` checks for the
-  decoder in the output of `7z i` and otherwise uses unar.
+  files but cannot unpack compressed ones. `find_extractors()` checks for the
+  decoder in the output of `7z i`.
+- The order is 7-Zip, Keka, unrar, unar. The author wants Keka before unar.
+- Keka (`Keka --cli unrar`) is sandboxed and refuses every folder that is not in
+  its File Access settings, with exit code 2 and "no file access". Then
+  `extract()` goes on to the next program. Do not work around the sandbox. The
+  links to the parts are inside the output folder so that Keka can read them.
+- To run the archive tests with Keka, use a temporary folder it may use:
+  `TMPDIR=~/some-folder python3 -m unittest`. Elsewhere they are skipped. GitHub
+  tests the same commands with plain unrar on Linux.
 
 ## Windows
 

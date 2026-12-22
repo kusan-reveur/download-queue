@@ -24,7 +24,7 @@ jobs:
           python-version: ${{ matrix.python }}
       # Windows machines come with 7-Zip.
       - if: runner.os == 'Linux'
-        run: sudo apt-get update -q && sudo apt-get install -yq unar
+        run: sudo apt-get update -q && sudo apt-get install -yq unar unrar
       - if: runner.os == 'macOS'
-        run: brew install unar
+        run: brew install unar && brew install --cask keka
       - run: python -m unittest -v

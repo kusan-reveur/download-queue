@@ -556,8 +556,8 @@ class IdentifyTests(QueueCase):
 
 
 class ExtractorTests(unittest.TestCase):
-    def find(self, tools):
-        """tools: name -> what "name i" prints"""
+    def find(self, tools, keka=False):
+        """tools: name -> what "name i" prints. Returns the names found."""
         def which(name, path=None):
             return name if name in tools and not path else None
 
@@ -565,30 +565,36 @@ class ExtractorTests(unittest.TestCase):
             return mock.Mock(stdout=tools[command[0]])
 
         with mock.patch.object(download_queue.shutil, "which", side_effect=which), \
-             mock.patch.object(download_queue.subprocess, "run", side_effect=run):
-            return download_queue.find_extractor()
+             mock.patch.object(download_queue.subprocess, "run", side_effect=run), \
+             mock.patch.object(download_queue.sys, "platform", "darwin" if keka else "linux"), \
+             mock.patch.object(download_queue.Path, "is_file", lambda path: "Applications" in str(path)
+                               and Path.home() not in path.parents):
+            return ["Keka" if "--cli" in command else command[-1] for command in download_queue.find_extractors()]
 
-    def test_seven_zip_needs_the_rar_decoder(self):
+    def test_order(self):
         opens_only = " 0     F         Rar5     rar r00       R a r ! 1A 07 01 00\n"
         full = opens_only + " 0  D     40305 Rar5\n"
-        self.assertEqual(self.find({"7z": full, "unar": ""}), "7z")
-        self.assertEqual(self.find({"7z": opens_only, "unar": ""}), "unar")
-        self.assertIsNone(self.find({"7z": opens_only}))
-        self.assertIsNone(self.find({}))
+        self.assertEqual(self.find({"7z": full, "unar": ""}, keka=True), ["7z", "Keka", "unar"])
+        self.assertEqual(self.find({"7z": opens_only, "unar": ""}, keka=True), ["Keka", "unar"])
+        self.assertEqual(self.find({"7z": opens_only, "unrar": "", "unar": ""}), ["unrar", "unar"])
+        self.assertEqual(self.find({"7z": opens_only}), [])
 
     @unittest.skipUnless(os.environ.get("CI"), "only where an extractor must be installed")
     def test_an_extractor_is_found(self):
-        self.assertIsNotNone(download_queue.find_extractor())
+        self.assertTrue(download_queue.find_extractors())
+
+
+KEKA = [command for command in download_queue.find_extractors() if "--cli" in command]
 
 
 class ArchiveTests(QueueCase):
-    tool = shutil.which("unar")
+    tools = [[shutil.which("unar")]]
 
     def setUp(self):
         super().setUp()
-        if not self.tool:
+        if not self.tools or not self.tools[0][0]:
             self.skipTest("extractor not installed")
-        patch = mock.patch.object(download_queue, "find_extractor", return_value=self.tool)
+        patch = mock.patch.object(download_queue, "find_extractors", return_value=self.tools)
         patch.start()
         self.addCleanup(patch.stop)
 
@@ -736,7 +742,7 @@ class ArchiveTests(QueueCase):
         self.assertEqual((self.left(), queue.kept), (["m.rar"], {"m.rar": "it needs a password"}))
 
     def test_without_an_extractor(self):
-        with mock.patch.object(download_queue, "find_extractor", return_value=None):
+        with mock.patch.object(download_queue, "find_extractors", return_value=[]):
             queue = self.download({"m.rar": rar5(EVEN)[0]})
         self.assertEqual(self.left(), ["m.rar"])
         self.assertIn("nothing installed", queue.kept["m.rar"])
@@ -752,7 +758,44 @@ class ArchiveTests(QueueCase):
 
 class SevenZipArchiveTests(ArchiveTests):
     """The same with 7-Zip. These files are not compressed, so any version will do."""
-    tool = shutil.which("7zz") or shutil.which("7z")
+    tools = [[shutil.which("7zz") or shutil.which("7z")]]
+
+
+class UnrarArchiveTests(ArchiveTests):
+    """The same with unrar, which is also what Keka uses."""
+    tools = [[shutil.which("unrar")]]
+
+
+class KekaArchiveTests(ArchiveTests):
+    """The same with Keka. It must be allowed to use the temporary folder, so for example:
+    TMPDIR=~/some-folder python3 -m unittest"""
+    tools = KEKA
+
+    def setUp(self):
+        super().setUp()
+        (self.output / "test.rar").write_bytes(rar5(EVEN)[0])
+        target, reason = download_queue.extract("test.rar", {1: "test.rar"}, self.output, KEKA)
+        shutil.rmtree(self.output)
+        self.output.mkdir()
+        if "File Access" in reason:
+            self.skipTest("Keka is not allowed to use this folder")
+        self.assertIsNotNone(target, reason)
+
+
+@unittest.skipUnless(KEKA and shutil.which("unar"), "needs Keka and unar")
+class KekaWithoutAccessTests(QueueCase):
+    def test_the_next_extractor_takes_over(self):
+        refusal = [sys.executable, "-c", "print('* Keka has no file access to x'); raise SystemExit(2)"]
+        for keka in (KEKA[0], refusal):
+            with self.subTest(keka[0]):
+                self.setUp()
+                (self.output / "m.rar").write_bytes(rar5([("movie.bin", MOVIE)])[0])
+                target, reason = download_queue.extract("m.rar", {1: "m.rar"}, self.output,
+                                                        [keka, [shutil.which("unar")]])
+                self.assertEqual((target and target.read_bytes(), reason), (MOVIE, ""))
+        target, reason = download_queue.extract("m.rar", {1: "m.rar"}, self.output, [refusal])
+        self.assertIsNone(target)
+        self.assertIn("File Access", reason)
 
 
 if __name__ == "__main__":

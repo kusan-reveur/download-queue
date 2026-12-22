@@ -57,10 +57,14 @@ Extracting needs one more program. Without it, archives are simply kept.
 | System | Install |
 | --- | --- |
 | Windows | [7-Zip](https://www.7-zip.org), or `winget install 7zip.7zip` |
-| macOS | `brew install unar` |
-| Linux | `unar`, for example `sudo apt install unar` |
+| macOS | `brew install unar`, or the app [Keka](https://www.keka.io) |
+| Linux | `unar` or `unrar`, for example `sudo apt install unar` |
 
-Homebrew's 7-Zip cannot unpack RAR files, so on macOS use `unar`.
+If you have several, the order is 7-Zip, Keka, `unrar`, `unar`. Homebrew's 7-Zip
+cannot unpack RAR files, so the script passes over it.
+
+Keka may only use folders you allow. Add your download folder once in Keka >
+Settings > File Access. Until then the script uses the next program.
 
 - A single `.rar` is extracted as soon as it is downloaded. For
   `name.part1.rar`, `name.part2.rar`, ... (or `name.rar`, `name.r00`, ...) the

@@ -35,7 +35,7 @@ PAGE_SUFFIXES = (".html", ".htm", ".php", ".asp", ".aspx", ".jsp")
 STATE_NAME = ".download-queue.json"
 OLD_STATE_NAME = ".megaup-done.json"  # Used until the script was renamed.
 if sys.platform == "darwin":
-    INSTALL_HINT = "Install unar: brew install unar"
+    INSTALL_HINT = "Install unar (brew install unar) or Keka (https://www.keka.io)"
 elif os.name == "nt":
     INSTALL_HINT = "Install 7-Zip: https://www.7-zip.org or winget install 7zip.7zip"
 else:
@@ -327,26 +327,32 @@ def is_last_volume(path: Path) -> bool | None:
         return None
 
 
-def find_extractor() -> str | None:
-    """Return 7-Zip if it can unpack RAR files, else unar.
+def find_extractors() -> list[list[str]]:
+    """Return the commands that can unpack RAR files, best first.
 
     Homebrew and some Linux systems leave the RAR decoder out of 7-Zip. Such a
-    version opens RAR files but fails on compressed contents.
+    version opens RAR files but fails on compressed contents, so it is left out.
     """
+    found = []
     folders = [None] + [os.path.join(os.environ[name], "7-Zip")
                         for name in ("ProgramFiles", "ProgramW6432") if name in os.environ]
     for folder in folders:  # None means the usual search path.
         for name in ("7zz", "7z"):
             tool = shutil.which(name, path=folder)
-            if tool:
+            if tool and [tool] not in found:
                 result = subprocess.run([tool, "i"], stdin=subprocess.DEVNULL, capture_output=True, text=True,
                                         errors="replace")
                 if re.search(r"\b4030\d\s+Rar\d", result.stdout):  # The decoder's entry in the list
-                    return tool
-    return shutil.which("unar")
+                    found.append([tool])
+    if sys.platform == "darwin":
+        for folder in (Path("/Applications"), Path.home() / "Applications"):
+            keka = folder / "Keka.app/Contents/MacOS/Keka"
+            if keka.is_file():
+                found.append([str(keka), "--cli", "unrar"])
+    return found + [[tool] for tool in (shutil.which("unrar"), shutil.which("unar")) if tool]
 
 
-def link_parts(title: str, parts: dict[int, str], output: Path, folders: list[Path]) -> Path:
+def link_parts(title: str, parts: dict[int, str], output: Path, inside: Path, outside: Path) -> Path:
     """Give the parts regular names in a temporary folder. Return the first one.
 
     unar only finds parts whose numbers have equally many digits: from part1.rar
@@ -360,8 +366,10 @@ def link_parts(title: str, parts: dict[int, str], output: Path, folders: list[Pa
             names[number] = f"archive.part{number:0{width}}.rar"
         else:
             names[number] = "archive.rar" if number == 1 else f"archive.r{number - 2:02}"
-    # Windows usually forbids symbolic links, but allows hard links on the same drive.
-    for folder, link in zip(folders, (os.symlink, os.link)):
+    # Inside the output folder first, because Keka may only be allowed there.
+    # Some drives have no symbolic links, so then outside. Windows usually
+    # forbids them, but allows hard links on the same drive.
+    for folder, link in ((inside, os.symlink), (outside, os.symlink), (inside, os.link)):
         try:
             for number, name in parts.items():
                 link(output / name, folder / names[number])
@@ -371,35 +379,47 @@ def link_parts(title: str, parts: dict[int, str], output: Path, folders: list[Pa
     return output / parts[1]
 
 
-def extract(title: str, parts: dict[int, str], output: Path, tool: str) -> tuple[Path | None, str]:
+def extract(title: str, parts: dict[int, str], output: Path, tools: list[list[str]]) -> tuple[Path | None, str]:
     """Extract a complete set. Return (what was created, "") or (None, reason)."""
     temporary = Path(tempfile.mkdtemp(prefix=".extracting-", dir=output))
-    links = Path(tempfile.mkdtemp(prefix="download-queue-"))
+    outside = Path(tempfile.mkdtemp(prefix="download-queue-"))
     try:
         content = temporary / "content" / re.sub(r"(\.part\*)?\.rar$", "", title)
         content.mkdir(parents=True)
-        first = link_parts(title, parts, output, [links, temporary])
-        name = Path(tool).stem
-        if name == "unar":
-            command = [tool, "-no-directory", "-no-recursion", "-force-rename",
-                       "-output-directory", str(content), str(first)]
-        else:  # The empty -p stops it from asking for a password.
-            command = [tool, "x", "-y", "-p", "-sccUTF-8", f"-o{content}", str(first)]
-        result = subprocess.run(command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                                encoding="utf-8", errors="replace")
-        entries = list(content.iterdir())
-        if result.returncode or not entries:
-            if re.search(r"requires a password|wrong password", result.stdout, re.IGNORECASE):
-                return None, "it needs a password"
-            lines = result.stdout.replace(str(first), parts[1]).strip().splitlines() or ["no output"]
-            return None, f"{name} failed: {next((x for x in lines if re.search('ailed|ERROR', x)), lines[-1]).strip()}"
-        # One file or folder goes straight to the output; more get a folder.
-        return move_without_overwriting(entries[0] if len(entries) == 1 else content, output), ""
+        inside = temporary / "parts"
+        inside.mkdir()
+        first = link_parts(title, parts, output, inside, outside)
+        reason = "nothing installed to extract it"
+        for tool in tools:
+            name = Path(tool[-1]).stem
+            if name == "unar":
+                options = ["-no-directory", "-no-recursion", "-force-rename",
+                           "-output-directory", str(content), str(first)]
+            elif name == "unrar":  # -p- stops it from asking for a password.
+                options = ["x", "-y", "-or", "-p-", "-idc", str(first), str(content) + os.sep]
+            else:  # 7-Zip; here an empty -p does that.
+                options = ["x", "-y", "-p", "-sccUTF-8", f"-o{content}", str(first)]
+            result = subprocess.run([*tool, *options], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                    stderr=subprocess.STDOUT, encoding="utf-8", errors="replace")
+            if result.returncode and "no file access" in result.stdout:  # Keka, and it has done nothing.
+                reason = f"Keka may not use {output}. Add it in Keka > Settings > File Access"
+                continue
+            entries = list(content.iterdir())
+            if result.returncode or not entries:
+                if re.search(r"requires a password|(wrong|incorrect) password|password is incorrect", result.stdout,
+                             re.IGNORECASE):
+                    return None, "it needs a password"
+                lines = result.stdout.replace(str(first), parts[1]).strip().splitlines() or ["no output"]
+                line = next((x for x in lines if re.search("ailed|ERROR|Cannot|error", x)), lines[-1]).strip()
+                return None, f"{name} failed: {line}"
+            # One file or folder goes straight to the output; more get a folder.
+            return move_without_overwriting(entries[0] if len(entries) == 1 else content, output), ""
+        return None, reason
     except OSError as error:
         return None, str(error)
     finally:
-        shutil.rmtree(temporary, ignore_errors=True)
-        shutil.rmtree(links, ignore_errors=True)  # Removes the links, not the files.
+        shutil.rmtree(temporary, ignore_errors=True)  # Removes the links, not the files.
+        shutil.rmtree(outside, ignore_errors=True)
 
 
 # --- Desktop ---------------------------------------------------------------
@@ -494,7 +514,7 @@ class Queue:
         self.questions: list[tuple[Download, list[str]]] = []  # With the links it could be for.
         for item, download in self.look():
             download.ignored = True  # Already there, finished or not: not ours.
-        self.extractor = find_extractor()
+        self.extractors = find_extractors()
         self.archives_changed = True
         self.failures: dict[frozenset[str], str] = {}  # Not retried within a run.
         self.kept: dict[str, str] = {}  # Archive set -> why it was not extracted.
@@ -684,14 +704,14 @@ class Queue:
                 self.kept[title] = f"missing part {', '.join(map(str, missing))}"
             elif complete is False:
                 self.kept[title] = f"missing the parts after part {max(parts)}"
-            elif not self.extractor:
+            elif not self.extractors:
                 self.kept[title] = "nothing installed to extract it"
             elif complete is None and not final:
                 self.kept[title] = "could not confirm that all parts are there"
             elif names not in self.failures:
                 print(f"{title}: extracting")
                 self.kept[title] = "extraction was interrupted"  # Stands if you press Ctrl-C.
-                target, reason = extract(title, parts, self.output, self.extractor)
+                target, reason = extract(title, parts, self.output, self.extractors)
                 if target:
                     self.record_extracted(names, target)
                     print(f"{title}: extracted to {target}")
@@ -749,7 +769,7 @@ class Queue:
         already = self.total - len(self.waiting)
         print(f"{self.total} links, {already} already done. Watching {self.watch}")
         print(HELP)
-        if not self.extractor:
+        if not self.extractors:
             print(f"RAR files will not be extracted: nothing installed that can. {INSTALL_HINT}")
         try:
             self.adopt()
