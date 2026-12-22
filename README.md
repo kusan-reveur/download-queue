@@ -9,7 +9,8 @@ python3 megaup.py urls.txt downloads
 ```
 
 `urls.txt` has one link per line. Blank lines and lines starting with `#` are
-ignored. It needs Python 3.9 or newer on macOS or Linux, and no packages.
+ignored. It needs Python 3.9 or newer on macOS or Linux, and `unar` to extract
+RAR files (`brew install unar`).
 
 For each link the script:
 
@@ -17,10 +18,27 @@ For each link the script:
 2. opens it in your default browser and shows a notification (macOS)
 3. waits for the finished file in `~/Downloads`
 4. moves it to the output folder, never overwriting, and opens the next link
+5. extracts RAR files and deletes the archives
 
 A file whose name does not match the link is never moved without asking you.
 While it runs, type `s` to skip, `r` to reopen the page or `q` to quit. Run the
 same command again to continue where you stopped.
+
+## RAR files
+
+- A single `.rar` is extracted as soon as it is downloaded. For
+  `name.part1.rar`, `name.part2.rar`, ... (or `name.rar`, `name.r00`, ...) the
+  script waits until every part is there.
+- One file or folder inside goes straight to the output folder. Several get a
+  folder named after the archive.
+- Archives are deleted for good, not moved to the Trash, and only when all parts
+  are there and extraction had no errors. Otherwise they are kept, and the
+  summary at the end says why.
+- Password-protected archives are kept. Extract them with
+  `unar -p PASSWORD name.part1.rar`.
+- Only files the script downloaded are touched, not other archives in the folder.
+
+## Options
 
 | Option | Meaning |
 | --- | --- |

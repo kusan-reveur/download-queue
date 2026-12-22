@@ -5,7 +5,7 @@ MegaUp's download host shows a Cloudflare check that is meant for a person, so
 this script does not try to get past it. It opens each link in your normal
 browser, you pass the check and press download, and the script does the rest:
 it waits for the file, moves it to the output folder, records it and opens the
-next link.
+next link. RAR files are extracted once every part is there, then deleted.
 """
 from __future__ import annotations
 
@@ -17,6 +17,7 @@ import select
 import shutil
 import subprocess
 import sys
+import tempfile
 import urllib.error
 import urllib.request
 import webbrowser
@@ -121,6 +122,114 @@ def save_state(path: Path, done: dict[str, str]) -> None:
     temporary.replace(path)
 
 
+# --- RAR archives ----------------------------------------------------------
+
+def archive_sets(names) -> dict[str, dict[int, str]]:
+    """Group RAR volumes: {set name: {part number: file name}}.
+
+    Covers name.rar, name.part1.rar + name.part2.rar, and name.rar + name.r00,
+    also when a browser saved a part as "name.part1 (1).rar".
+    """
+    sets: dict[str, dict[int, str]] = {}
+    for name in names:
+        modern = re.fullmatch(r"(.+)\.part(\d+)(?: ?\(\d+\))?\.rar", name, re.IGNORECASE)
+        classic = re.fullmatch(r"(.+)\.(?:rar|r(\d\d))", name, re.IGNORECASE)
+        if modern:
+            sets.setdefault(modern[1] + ".part*.rar", {})[int(modern[2])] = name
+        elif classic:
+            sets.setdefault(classic[1] + ".rar", {})[int(classic[2]) + 2 if classic[2] else 1] = name
+    return sets
+
+
+def is_last_volume(path: Path) -> bool | None:
+    """Read the RAR end marker: True if no part follows, None if unreadable.
+
+    This matters because unar reports success when the last part is missing and
+    the split happens to fall between two files.
+    """
+    def number(data: bytes, at: int) -> tuple[int, int]:  # RAR 5 variable-length integer
+        value = shift = 0
+        while True:
+            value |= (data[at] & 127) << shift
+            at, shift = at + 1, shift + 7
+            if data[at - 1] < 128:
+                return value, at
+
+    try:
+        with path.open("rb") as file:
+            signature = file.read(7)
+            if signature == b"Rar!\x1a\x07\x00":  # RAR 1.5 to 4
+                while True:
+                    head = file.read(7)
+                    kind, flags = head[2], int.from_bytes(head[3:5], "little")
+                    size = int.from_bytes(head[5:7], "little")
+                    if kind == 0x7B:
+                        return not flags & 1
+                    if size < 7 or (kind == 0x73 and flags & 0x80):  # Damaged or encrypted
+                        return None
+                    rest = file.read(size - 7)
+                    data = int.from_bytes(rest[:4], "little") if flags & 0x8000 else 0
+                    if kind == 0x74 and flags & 0x100:  # File over 4 GB
+                        data += int.from_bytes(rest[25:29], "little") << 32
+                    file.seek(data, os.SEEK_CUR)
+            if signature + file.read(1) != b"Rar!\x1a\x07\x01\x00":
+                return None
+            while True:  # RAR 5
+                head = file.read(7)
+                size, at = number(head, 4)
+                file.seek(at - len(head), os.SEEK_CUR)
+                block = file.read(size)
+                kind, at = number(block, 0)
+                flags, at = number(block, at)
+                if kind == 4:  # Encrypted
+                    return None
+                if flags & 1:
+                    at = number(block, at)[1]
+                data = 0
+                if flags & 2:
+                    data, at = number(block, at)
+                if kind == 5:
+                    return not number(block, at)[0] & 1
+                file.seek(data, os.SEEK_CUR)
+    except IndexError:  # The file ended early.
+        return None
+
+
+def extract(title: str, parts: dict[int, str], output: Path) -> tuple[Path | None, str]:
+    """Extract a complete set. Return (what was created, "") or (None, reason)."""
+    folder_name = re.sub(r"(\.part\*)?\.rar$", "", title)
+    temporary = Path(tempfile.mkdtemp(prefix=".extracting-", dir=output))
+    links = Path(tempfile.mkdtemp(prefix="megaup-"))
+    try:
+        # unar only finds parts whose numbers have equally many digits: from
+        # part1.rar it stops at part9.rar, sometimes without an error. So give
+        # it links with padded names instead of the files themselves.
+        width = len(str(max(parts)))
+        for number, name in parts.items():
+            if title.endswith(".part*.rar"):
+                link = f"archive.part{number:0{width}}.rar"
+            else:
+                link = "archive.rar" if number == 1 else f"archive.r{number - 2:02}"
+            (links / link).symlink_to(output / name)
+        first = min(links.iterdir(), key=lambda link: (link.suffix != ".rar", link.name))
+        content = temporary / folder_name
+        content.mkdir()
+        result = subprocess.run(
+            ["unar", "-no-directory", "-no-recursion", "-force-rename", "-output-directory", str(content), str(first)],
+            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace")
+        if "requires a password" in result.stdout:
+            return None, "it needs a password"
+        entries = list(content.iterdir())
+        if result.returncode or not entries:
+            lines = result.stdout.replace(str(first), parts[1]).strip().splitlines() or ["no output"]
+            return None, f"unar failed: {next((line for line in lines if 'ailed' in line), lines[-1]).strip()}"
+        # One file or folder goes straight to the output; more get a folder.
+        return move_without_overwriting(entries[0] if len(entries) == 1 else content, output), ""
+    finally:
+        shutil.rmtree(temporary, ignore_errors=True)
+        shutil.rmtree(links, ignore_errors=True)  # Removes the links, not the files.
+
+
 # --- Desktop ---------------------------------------------------------------
 
 def open_in_browser(url: str, app: str | None = None) -> None:
@@ -166,6 +275,10 @@ class Queue:
         self.gone: list[str] = []
         self.known = finished_files(self.watch)  # Already there; not ours.
         self.last_scan: dict[str, tuple[int, int]] = {}
+        self.can_extract = shutil.which("unar") is not None
+        self.archives_changed = True
+        self.failures: dict[frozenset[str], str] = {}  # Not retried within a run.
+        self.kept: dict[str, str] = {}  # Archive set -> why it was not extracted.
         self.quit = False
         self.stdin_open = True
 
@@ -224,15 +337,72 @@ class Queue:
 
     def finish(self, url: str, name: str) -> None:
         target = move_without_overwriting(self.watch / name, self.output)
-        if target.parent == self.watch:
-            self.known.update({name: finished_files(self.watch).get(name)})
-        else:
-            self.known.pop(name, None)
+        self.known.pop(name, None)
+        self.remember(target)
         self.done[url] = target.name
         save_state(self.state_path, self.done)
+        self.archives_changed = True
         if url in self.active:
             self.active.remove(url)
         print(f"{self.label(url)}: saved as {target}")
+
+    def remember(self, target: Path) -> None:
+        """Do not mistake our own output for a new download."""
+        if self.watch == self.output:
+            signature = finished_files(self.watch).get(target.name)
+            if signature:
+                self.known[target.name] = signature
+
+    def extract_archives(self, final: bool = False) -> None:
+        """Extract complete sets and delete their archives.
+
+        Only looks at files this script downloaded. Archives are deleted only if
+        every part is there, the last one says so, and unar reported no error.
+        """
+        self.archives_changed = False
+        self.kept = {}
+        present = [name for name in self.done.values() if (self.output / name).is_file()]
+        for title, parts in archive_sets(present).items():
+            names = frozenset(parts.values())
+            missing = sorted(set(range(1, max(parts) + 1)) - set(parts))
+            complete = is_last_volume(self.output / parts[max(parts)])
+            if missing:
+                self.kept[title] = f"missing part {', '.join(map(str, missing))}"
+            elif complete is False:
+                self.kept[title] = f"missing the parts after part {max(parts)}"
+            elif not self.can_extract:
+                self.kept[title] = "unar is not installed"
+            elif complete is None and not final:
+                self.kept[title] = "could not confirm that all parts are there"
+            elif names not in self.failures:
+                print(f"{title}: extracting")
+                self.kept[title] = "extraction was interrupted"  # Stands if you press Ctrl-C.
+                target, reason = extract(title, parts, self.output)
+                if target:
+                    self.record_extracted(names, target)
+                    print(f"{title}: extracted to {target}")
+                    if complete:
+                        self.delete_archives(names)
+                        del self.kept[title]
+                        continue
+                    reason = "extracted, but could not confirm that all parts were there"
+                print(f"{title}: archive kept, {reason}")
+                self.failures[names] = reason
+            if names in self.failures:
+                self.kept[title] = self.failures[names]
+
+    def record_extracted(self, names: frozenset[str], target: Path) -> None:
+        self.remember(target)
+        for url, name in self.done.items():
+            if name in names:
+                self.done[url] = f"extracted to {target.name}"
+        save_state(self.state_path, self.done)
+
+    def delete_archives(self, names: frozenset[str]) -> None:
+        for name in names:
+            (self.output / name).unlink()
+            self.known.pop(name, None)
+        print(f"Deleted {len(names)} archive file{'s' if len(names) > 1 else ''}")
 
     def command(self, line: str) -> None:
         words = line.lower().split()
@@ -262,14 +432,19 @@ class Queue:
                 self.stdin_open = False
 
     def run(self) -> bool:
-        """Return True if every link has been downloaded."""
+        """Return True if every link was downloaded and every RAR extracted."""
         already = self.total - len(self.waiting)
         print(f"{self.total} links, {already} already done. Watching {self.watch}")
         print(HELP)
+        if not self.can_extract:
+            print("unar is not installed, so RAR files will not be extracted (macOS: brew install unar)")
         try:
             while not self.quit:
-                self.fill()
+                self.fill()  # First, so you can start the next download meanwhile.
+                if self.archives_changed:
+                    self.extract_archives()
                 if not self.active:
+                    self.extract_archives(final=True)
                     break
                 self.read_commands()
                 self.collect()
@@ -284,10 +459,12 @@ class Queue:
         for title, urls in (("Skipped", self.skipped), ("No longer on MegaUp", self.gone), ("Not done", left)):
             if urls:
                 print(f"{title}:", *urls, sep="\n  ")
-        if saved < self.total:
-            print("Run the same command again to retry these.")
+        if self.kept:
+            print("RAR files kept:", *(f"{title}: {reason}" for title, reason in self.kept.items()), sep="\n  ")
+        if saved < self.total or self.kept:
+            print("Run the same command again to retry.")
         self.notifier(f"Finished: {saved} of {self.total} downloaded")
-        return saved == self.total
+        return saved == self.total and not self.kept
 
 
 def main() -> int:
