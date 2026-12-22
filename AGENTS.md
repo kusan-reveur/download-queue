@@ -16,13 +16,16 @@
 
 The README links to `download-queue.zip` in the latest release, so every release
 needs a file with that name. Build it from the tag with `git archive`, never from
-the folder: that keeps the author's own `urls.txt` out and the launcher
-executable. Push `main` and let GitHub's tests pass first.
+the folder: that keeps the author's own `urls.txt` out. Push `main` and let
+GitHub's tests pass first.
+
+Version 1.0 had files to start it with a double-click. They were removed on
+purpose: macOS blocks them after a download unless they are signed.
 
 ```bash
-git tag v1.1 && git push origin v1.1
-git archive --format=zip --prefix=download-queue/ -o /tmp/download-queue.zip v1.1 README.md LICENSE download_queue.py start-mac.command start-windows.bat urls.txt
-gh release create v1.1 /tmp/download-queue.zip --verify-tag --title "Download queue 1.1" --notes "What changed"
+git tag v1.2 && git push origin v1.2
+git archive --format=zip --prefix=download-queue/ -o /tmp/download-queue.zip v1.2 README.md LICENSE download_queue.py urls.txt
+gh release create v1.2 /tmp/download-queue.zip --verify-tag --title "Download queue 1.2" --notes "What changed"
 ```
 
 ## Recognising downloads
@@ -85,7 +88,6 @@ tests run with every extractor that is installed.
 - Virus scanners and browsers can hold a finished file for a moment:
   `patiently()` retries, and `finish()` tries again on the next round.
 - The source site is in the `Zone.Identifier` stream of a file.
-- `start-windows.bat` needs CRLF line endings; `.gitattributes` keeps them.
 
 ## Why it is not fully unattended (checked 2026-12-22)
 
@@ -106,5 +108,4 @@ tests run with every extractor that is installed.
   by name only, has finished real downloads on macOS.
 - The percentage with a real Safari download. The key name comes from other
   tools that read Safari's files, and the tests imitate the folder.
-- Double-clicking the launchers. The tests run them directly.
 - Compressed RAR files. The generated test files are uncompressed.

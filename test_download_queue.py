@@ -226,21 +226,6 @@ class CommandLineTests(unittest.TestCase):
             self.assertEqual((result.returncode, result.stderr), (0, ""))
 
 
-    def test_launchers(self):
-        with tempfile.TemporaryDirectory(prefix="with space ") as folder:
-            name = "start-windows.bat" if os.name == "nt" else "start-mac.command"
-            source = Path(download_queue.__file__).resolve().parent
-            for file in ("download_queue.py", name):
-                shutil.copy(source / file, folder)
-            Path(folder, "urls.txt").write_text(A)
-            Path(folder, "downloads").mkdir()
-            download_queue.save_state(Path(folder, "downloads", download_queue.STATE_NAME), {A: "done.zip"})
-            result = subprocess.run([str(Path(folder, name)), "--watch", folder], cwd=Path.home(),
-                                    stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=30,
-                                    env=self.environment(folder))
-            self.assertIn("1 of 1 downloaded", result.stdout, result.stderr)
-            self.assertNotIn("Python is missing", result.stdout)
-
     @unittest.skipIf(os.name == "nt", "needs a Unix terminal")
     def test_live_line_in_a_terminal(self):
         import fcntl

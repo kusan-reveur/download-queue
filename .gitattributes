@@ -1,3 +1,0 @@
-# Windows needs its own line endings in .bat files, and macOS in .command files.
-*.bat -text
-*.command text eol=lf

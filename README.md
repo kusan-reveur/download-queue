@@ -21,18 +21,24 @@ Works on macOS, Windows and Linux with Python 3.9 or newer.
 
 ## Use
 
-Put your links in `urls.txt`, one per line. Then double-click `start-mac.command`
-or `start-windows.bat`, or run this in a terminal:
+1. Put your links in `urls.txt`, one per line.
+2. Open a terminal in the `download-queue` folder:
+   - macOS: open Terminal, type `cd` and a space, drag the folder into the
+     window and press Return.
+   - Windows: right-click the folder and choose Open in Terminal.
+3. Run the script.
+
+On macOS and Linux:
 
 ```bash
 python3 download_queue.py
 ```
 
-In a Windows terminal, use `py download_queue.py`.
+On Windows:
 
-Your system may block the double-click the first time. On macOS, allow it under
-System Settings > Privacy & Security > Open Anyway. On Windows, choose More info >
-Run anyway.
+```bash
+py download_queue.py
+```
 
 The files end up in a `downloads` folder. To use other names:
 `python3 download_queue.py my-links.txt my-folder`. Blank lines and lines
