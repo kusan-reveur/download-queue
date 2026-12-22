@@ -1,0 +1,5 @@
+__pycache__/
+.DS_Store
+# Personal link lists and downloaded files
+/*.txt
+/downloads/
