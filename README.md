@@ -30,7 +30,7 @@ For each link the script:
 2. opens it in your default browser and notifies you
 3. recognises the download you start and waits until it is finished
 4. moves it to the output folder, never overwriting, and opens the next link
-5. extracts RAR files and deletes the archives
+5. extracts RAR files and deletes the archives (or keeps them, with `--keep`)
 
 While it runs, type `s` to skip, `r` to reopen the page or `q` to quit. Run the
 same command again to continue where you stopped.
@@ -71,9 +71,10 @@ Settings > File Access. Until then the script uses the next program.
   script waits until every part is there.
 - One file or folder inside goes straight to the output folder. Several get a
   folder named after the archive.
-- Archives are deleted for good, not moved to the Trash, and only when all parts
-  are there and extraction had no errors. Otherwise they are kept, and the
-  summary at the end says why.
+- Archives are deleted for good, not moved to the Trash. Use `--keep` to keep
+  them.
+- They are only deleted when all parts are there and extraction had no errors.
+  Otherwise they are kept, and the summary at the end says why.
 - Password-protected archives are kept. Extract them yourself, for example with
   `unar -p PASSWORD name.part1.rar`.
 - Only files the script downloaded are touched, not other archives in the folder.
@@ -85,6 +86,7 @@ Settings > File Access. Until then the script uses the next program.
 | `--tabs 3` | Keep three links open at once, so you can start several in one go |
 | `--browser "Brave Browser"` | Use another browser. Outside macOS, give its program file |
 | `--watch DIR` | Folder your browser saves to, if it is not `Downloads` in your home folder |
+| `--keep` | Keep RAR files after extracting them |
 | `--no-check` | Open MegaUp links even if MegaUp reports them as deleted |
 
 ## Tips

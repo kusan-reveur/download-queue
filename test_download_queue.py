@@ -598,10 +598,10 @@ class ArchiveTests(QueueCase):
         patch.start()
         self.addCleanup(patch.stop)
 
-    def download(self, files, listed=None, final=True):
+    def download(self, files, listed=None, final=True, **options):
         """Finish a download of each file, then extract. Returns the queue."""
         names = listed or list(files)
-        queue = self.queue([f"https://megaup.net/id{i}/{n}" for i, n in enumerate(names)], tabs=len(names))
+        queue = self.queue([f"https://megaup.net/id{i}/{n}" for i, n in enumerate(names)], tabs=len(names), **options)
         queue.fill()
         for name, data in files.items():
             (self.watch / name).write_bytes(data)
@@ -652,6 +652,15 @@ class ArchiveTests(QueueCase):
                     self.download(self.parts(make(files, 12), f"m.part{pattern}.rar"))
                     self.assertEqual(self.left(), ["m"])
                     self.assertEqual(sorted(p.name for p in (self.output / "m").iterdir()), [n for n, _ in files])
+
+    def test_keep(self):
+        files = self.parts(rar5([("movie.bin", MOVIE)], 3))
+        queue = self.download(files, keep=True)
+        self.assertEqual(self.left(), [*sorted(files), "movie.bin"])
+        self.assertEqual(queue.kept, {})  # Nothing went wrong, so nothing to report.
+        again = self.queue([f"https://megaup.net/id{i}/{name}" for i, name in enumerate(files)])
+        again.extract_archives(final=True)  # Not extracted a second time, nor deleted without --keep.
+        self.assertEqual(self.left(), [*sorted(files), "movie.bin"])
 
     def test_old_style_volume_names(self):
         contents = rar4([("movie.bin", MOVIE)], 3, new_names=False)

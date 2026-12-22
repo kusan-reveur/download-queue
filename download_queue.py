@@ -4,7 +4,8 @@
 It opens each link in your normal browser and you start the download, including
 any check the site has for people. The script does the rest: it recognises the
 download, waits for it, moves it to the output folder, records it and opens the
-next link. RAR files are extracted once every part is there, then deleted.
+next link. RAR files are extracted once every part is there, then deleted
+(unless you use --keep).
 """
 from __future__ import annotations
 
@@ -494,10 +495,10 @@ class Keyboard:
 # --- Queue -----------------------------------------------------------------
 
 class Queue:
-    def __init__(self, links, watch, output, tabs=1, check=True, opener=open_in_browser, gone=is_gone,
+    def __init__(self, links, watch, output, tabs=1, check=True, keep=False, opener=open_in_browser, gone=is_gone,
                  notifier=notify, keyboard=None, sources=recorded_sources, clock=time.monotonic):
         self.watch, self.output = Path(watch), Path(output)
-        self.tabs, self.check = tabs, check
+        self.tabs, self.check, self.keep = tabs, check, keep
         self.opener, self.gone_check, self.notifier = opener, gone, notifier
         self.keyboard = keyboard or Keyboard()
         self.sources, self.clock = sources, clock
@@ -688,7 +689,7 @@ class Queue:
     # Archives
 
     def extract_archives(self, final: bool = False) -> None:
-        """Extract complete sets and delete their archives.
+        """Extract complete sets and delete their archives, unless they are to be kept.
 
         Only looks at files this script downloaded. Archives are deleted only if
         every part is there, the last one says so, and extraction had no errors.
@@ -716,7 +717,8 @@ class Queue:
                     self.record_extracted(names, target)
                     print(f"{title}: extracted to {target}")
                     if complete:
-                        self.delete_archives(names)
+                        if not self.keep:
+                            self.delete_archives(names)
                         del self.kept[title]
                         continue
                     reason = "extracted, but could not confirm that all parts were there"
@@ -814,6 +816,7 @@ def main() -> int:
                                           'like "Brave Browser", or its program file elsewhere')
     parser.add_argument("--tabs", type=int, default=1, help="links to have open at once (default: 1)")
     parser.add_argument("--no-check", action="store_true", help="open links even if MegaUp reports them as deleted")
+    parser.add_argument("--keep", action="store_true", help="keep RAR files after extracting them")
     options = parser.parse_args()
     if options.tabs < 1:
         parser.error("--tabs must be at least 1")
@@ -831,7 +834,7 @@ def main() -> int:
     except OSError as error:
         parser.error(str(error))
 
-    queue = Queue(links, options.watch.resolve(), options.output.resolve(), options.tabs, not options.no_check,
+    queue = Queue(links, options.watch.resolve(), options.output.resolve(), options.tabs, not options.no_check, options.keep,
                   opener=lambda url: open_in_browser(url, options.browser))
     return 0 if queue.run() else 1
 
